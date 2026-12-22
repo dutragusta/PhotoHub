@@ -48,7 +48,18 @@ async function upload(f,chunk){
  try{
  const cache=JSON.stringify([link,f.name,f.size,f.lastModified])
  let {id,hashes=[]}=JSON.parse(localStorage.getItem(cache)||'{}'),off=0
- const signature=async start=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await f.slice(start,start+chunk).arrayBuffer()))).join('.')
+ const signature=async start=>{
+ const bytes=new Uint8Array(await f.slice(start,start+chunk).arrayBuffer())
+ // crypto.subtle só existe em contexto seguro (HTTPS/localhost); no portal
+ // aberto por HTTP na rede local ele é undefined. Nesse caso usa cyrb53
+ // duplo (Math.imul, rápido em chunks de 2 MiB) só para conferir a retomada.
+ if(globalThis.crypto?.subtle)return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))).join('.')
+ let h1=0xdeadbeef^bytes.length,h2=0x41c6ce57^bytes.length
+ for(let i=0;i<bytes.length;i++){h1=Math.imul(h1^bytes[i],2654435761);h2=Math.imul(h2^bytes[i],1597334677)}
+ h1=Math.imul(h1^(h1>>>16),2246822507)^Math.imul(h2^(h2>>>13),3266489909)
+ h2=Math.imul(h2^(h2>>>16),2246822507)^Math.imul(h1^(h1>>>13),3266489909)
+ return (h2>>>0)+'.'+(h1>>>0)
+ }
  if(id){
  const state=await api('status',{},id)
  if(state.expired)id=null

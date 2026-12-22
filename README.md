@@ -2,7 +2,7 @@
 
 Portal de recebimento privado por convite. O Node.js roda no Termux e usa SQLite integrado. O adaptador chama o gotohp-cli em Debian ARM64 via PRoot, que executa programas Linux no Android sem root. O pacote contém o código do PhotoHub. O CLI é um projeto independente baixado e compilado no aparelho.
 
-## Modo standalone: tudo no APK, sem Termux (2.0.1)
+## Modo standalone: tudo no APK, sem Termux (2.0.2)
 
 A partir da versão 2.0, o app Android (`android-login/`) também roda o
 PhotoHub inteiro sozinho, sem Termux/proot/Debian: portal de convidados,
@@ -13,7 +13,7 @@ são separados.
 
 Uso rápido:
 
-1. Instale o APK 2.0.1 no aparelho servidor (ex.: Moto G9 Play), abra o app e
+1. Instale o APK 2.0.2 no aparelho servidor (ex.: Moto G9 Play), abra o app e
    toque em **Entrar com Google (standalone)** para conectar a conta dedicada.
 2. Toque em **Ligar servidor** (notificação fixa "PhotoHub rodando"; o
    aparelho precisa ficar ligado, na tomada e com internet) e aceite a
@@ -31,7 +31,10 @@ Uso rápido:
 5. A pessoa abre o link no navegador, sobe fotos e vídeos e aguarda o
    "✅ Salvo no álbum — pode apagar do celular" (confirmação automática só
    com prova no JSON do gotohp, igual ao modo Termux). Acompanhe os
-   recebimentos e revogue links no painel do app.
+   recebimentos e revogue links no painel do app. O envio funciona tanto
+   pelo túnel HTTPS quanto pelo link HTTP da rede local. O botão **Limpar
+   recebimentos** apaga registros/arquivos de envios parados, com falha, em
+   revisão e confirmados, preservando fila e envio em andamento.
 
 Detalhes de implementação, compilação (`build-gotohp.sh`,
 `build-cloudflared.sh`, `build-apk.sh`), roteiro de teste completo e

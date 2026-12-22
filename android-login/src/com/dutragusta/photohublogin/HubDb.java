@@ -221,6 +221,10 @@ final class HubDb extends SQLiteOpenHelper {
         getWritableDatabase().update("jobs", values, "id=?", new String[]{id});
     }
 
+    synchronized int deleteJob(String id) {
+        return getWritableDatabase().delete("jobs", "id=?", new String[]{id});
+    }
+
     synchronized void exec(String sql, Object... args) {
         getWritableDatabase().execSQL(sql, args);
     }

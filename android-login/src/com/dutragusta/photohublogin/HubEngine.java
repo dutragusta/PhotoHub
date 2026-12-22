@@ -213,6 +213,44 @@ final class HubEngine {
         }
     }
 
+    /** Reserva o job (escrita de chunk, limpeza); false se já estiver em uso. */
+    boolean tryClaim(String jobId) {
+        synchronized (busy) {
+            return busy.add(jobId);
+        }
+    }
+
+    void release(String jobId) {
+        synchronized (busy) {
+            busy.remove(jobId);
+        }
+    }
+
+    /**
+     * Botão "Limpar recebimentos": apaga registro e arquivo local dos jobs
+     * que não estão ativos (recebendo travado, falha, revisar, confirmado e
+     * terminais), preservando "fila" e "enviando". Cada job é reservado em
+     * busy e o estado é reconferido antes de apagar, para nunca remover
+     * arquivo de envio em andamento. Retorna quantos foram apagados.
+     */
+    int clearRecebimentos() {
+        int removed = 0;
+        for (HubDb.Job job : db.jobsByState("recebendo", "falha", "revisar",
+                "confirmado", "duplicado", "cópia", "expirado")) {
+            if (!tryClaim(job.id)) continue;
+            try {
+                HubDb.Job fresh = db.getJob(job.id);
+                if (fresh == null || "fila".equals(fresh.state)
+                        || "enviando".equals(fresh.state)) continue;
+                file(fresh.id).delete();
+                removed += db.deleteJob(fresh.id);
+            } finally {
+                release(job.id);
+            }
+        }
+        return removed;
+    }
+
     void clean() {
         lastClean = System.currentTimeMillis();
         db.exec("UPDATE jobs SET state='expirado' WHERE state='recebendo' "

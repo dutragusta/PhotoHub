@@ -78,8 +78,14 @@ if [[ -z "${KEYSTORE:-}" ]]; then
   echo "AVISO: APK assinado com chave de debug descartável."
 fi
 
+# KEY_PASS vazio: omite --key-pass (keystore PKCS12 usa a senha da loja;
+# passar a mesma senha explicitamente faz o apksigner falhar ao abrir a chave).
+KEY_PASS_ARG=()
+if [[ -n "${KEY_PASS:-}" ]]; then
+  KEY_PASS_ARG=(--key-pass "pass:$KEY_PASS")
+fi
 "$BT/apksigner" sign --ks "$KEYSTORE" \
-  --ks-pass "pass:$KEYSTORE_PASS" --key-pass "pass:$KEY_PASS" \
+  --ks-pass "pass:$KEYSTORE_PASS" "${KEY_PASS_ARG[@]}" \
   --out PhotoHub-Login.apk "$OUT/aligned.apk"
 "$BT/apksigner" verify --print-certs PhotoHub-Login.apk | head -3
 ls -lh PhotoHub-Login.apk

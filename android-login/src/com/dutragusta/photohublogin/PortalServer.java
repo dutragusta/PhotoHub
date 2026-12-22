@@ -241,6 +241,13 @@ final class PortalServer {
             HubDb.Job job = db.getJob(headers.get("x-id"));
             check(job != null && job.link.equals(link.id), 404, "Envio inexistente");
             if ("/part".equals(path)) {
+                // Reserva o job durante a escrita: a limpeza do painel nunca
+                // apaga arquivo de chunk sendo gravado.
+                check(engine.tryClaim(job.id), 409, "Parte fora de ordem");
+                String claimedId = job.id;
+                try {
+                job = db.getJob(claimedId);
+                check(job != null && job.link.equals(link.id), 404, "Envio inexistente");
                 long offset;
                 try {
                     offset = Long.parseLong(headers.getOrDefault("x-offset", "-1"));
@@ -251,7 +258,7 @@ final class PortalServer {
                 check(freshLink != null && freshLink.active == 1
                         && freshLink.expires > HubDb.now(), 403,
                         "Link inválido, expirado ou revogado");
-                check("recebendo".equals(job.state) && !engine.isBusy(job.id)
+                check("recebendo".equals(job.state)
                                 && offset == job.off
                                 && len == Math.min(HubEngine.CHUNK, job.size - job.off)
                                 && len > 0,
@@ -275,6 +282,9 @@ final class PortalServer {
                 values.put("off", job.off + len);
                 values.put("updated", HubDb.now());
                 db.updateJob(job.id, values);
+                } finally {
+                    engine.release(claimedId);
+                }
             } else {
                 parseJson(raw);
             }

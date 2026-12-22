@@ -2,6 +2,7 @@ package com.dutragusta.photohublogin;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -336,10 +337,40 @@ public class MainActivity extends Activity {
         jobsLayout.setOrientation(LinearLayout.VERTICAL);
         column.addView(jobsLayout);
 
+        Button clearJobsButton = new Button(this);
+        clearJobsButton.setText("Limpar recebimentos");
+        clearJobsButton.setOnClickListener(v -> confirmClearJobs());
+        column.addView(clearJobsButton);
+
         Button refreshButton = new Button(this);
         refreshButton.setText("Atualizar painel");
         refreshButton.setOnClickListener(v -> refreshPanel());
         column.addView(refreshButton);
+    }
+
+    private void confirmClearJobs() {
+        new AlertDialog.Builder(this)
+                .setTitle("Limpar recebimentos?")
+                .setMessage("Apaga os registros e os arquivos locais dos "
+                        + "recebimentos parados, com falha, em revisão e já "
+                        + "confirmados. Envios na fila ou em andamento são "
+                        + "preservados.\n\nAtenção: itens em \"revisar\" ainda "
+                        + "não têm confirmação no Google Fotos — limpar apaga "
+                        + "a cópia local deles.")
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Limpar", (dialog, which) -> new Thread(() -> {
+                    int removed = HubEngine.get(this).clearRecebimentos();
+                    runOnUiThread(() -> {
+                        statusView.setText(removed == 0
+                                ? "Nada para limpar: nenhum recebimento parado, "
+                                        + "com falha, em revisão ou confirmado."
+                                : "Recebimentos limpos: " + removed
+                                        + (removed == 1 ? " item apagado."
+                                                : " itens apagados."));
+                        refreshPanel();
+                    });
+                }).start())
+                .show();
     }
 
     private void toggleServer() {

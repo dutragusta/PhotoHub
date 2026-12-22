@@ -29,3 +29,22 @@ test('Cliente retoma após resposta perdida e separa arquivos com metadados igua
  await vm.runInContext('upload(f,4)',ctx)
  assert.equal(files[1],'12345678')
 })
+
+test('Cliente envia sem crypto.subtle (HTTP na rede local)',async()=>{
+ const ids={},storage=new Map(),files=[]
+ const ctx=vm.createContext({document:{documentElement:{dataset:{mode:'portal'}},createElement:()=>new Element(),getElementById:id=>ids[id]??=new Element()},location:{hash:'#abc'},sessionStorage:{},localStorage:{setItem:(k,v)=>storage.set(k,v),getItem:k=>storage.get(k),removeItem:k=>storage.delete(k)},Blob,crypto:{},AbortSignal,setTimeout:f=>f(),fetch:async(url,opts)=>{
+ const i=Number(opts.headers['X-Id'])
+ if(url==='/info')return Response.json({title:'Viagem',album:'Viagem',chunk:4})
+ if(url==='/start'){files.push('');return Response.json({id:String(files.length-1)})}
+ if(url==='/part')files[i]+=await opts.body.text()
+ return Response.json({off:files[i].length,state:'confirmado',album:'Viagem',note:'salvo no álbum'})
+ }})
+ vm.runInContext(fs.readFileSync('app.js','utf8'),ctx)
+ ctx.f=Object.assign(new Blob(['12345678']),{name:'foto.jpg',lastModified:1})
+ await vm.runInContext('upload(f,4)',ctx)
+ assert.equal(files[0],'12345678')
+ // Hash de sessão anterior (outro algoritmo) não trava: reinicia o envio.
+ storage.set(JSON.stringify(['abc','foto.jpg',8,1]),JSON.stringify({id:'0',hashes:['1.2.3']}))
+ await vm.runInContext('upload(f,4)',ctx)
+ assert.equal(files[1],'12345678')
+})

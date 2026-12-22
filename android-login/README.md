@@ -165,7 +165,7 @@ fase 2 (login standalone → foto de teste → conferir o álbum **PhotoHub
 Standalone** no Google Fotos). O token do teste anterior já foi consumido/
 expirou; é só entrar de novo.
 
-### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.1`, versionCode 6)
+### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.2`, versionCode 7)
 
 Confirmado no Moto G9 Play com o `1.3-proto`: login standalone e foto de
 teste fecharam o ciclo — álbum **PhotoHub Standalone** criado, qualidade
@@ -203,8 +203,14 @@ dentro do app, sem Termux:
 - **Painel nativo**: criar link (título, álbum com default = título, dias,
   GiB; token `SecureRandom` de 24 bytes em hex), listar links com **Copiar
   link**, **Compartilhar** (Intent) e **Revogar**, listar recebimentos
-  recentes com estado (e Confirmar backup/Reenviar quando aplicável) e
-  mostrar a conta standalone conectada, com aviso se não houver.
+  recentes com estado (e Confirmar backup/Reenviar quando aplicável),
+  botão **Limpar recebimentos** (com confirmação; apaga registro e arquivo
+  local de `recebendo` travado, `falha`, `revisar`, `confirmado` e terminais,
+  preservando `fila`/`enviando` e qualquer chunk sendo gravado) e
+  mostrar a conta standalone conectada, com aviso se não houver. A
+  assinatura de chunks do portal usa SHA-256 em contexto seguro e um hash
+  rápido (cyrb53 duplo) no HTTP da rede local, onde `crypto.subtle` não
+  existe.
 - **Túnel público** (`TunnelManager`): cloudflared compilado do fonte
   oficial (tag fixa) com cgo+NDK pelo `build-cloudflared.sh` — o binário
   oficial estático/sem cgo falhava de DNS no Android, mesmo problema do
@@ -222,7 +228,7 @@ dentro do app, sem Termux:
   a rede permitir saída TCP/853); o cgo conserta a resolução dos hosts
   seguintes via DNS do sistema.
 
-Compilar a 2.0.1:
+Compilar a 2.0.2:
 
 ```bash
 bash build-gotohp.sh       # libgotohp.so (cgo+NDK)
@@ -236,7 +242,7 @@ teste continuam funcionando como antes.
 
 Roteiro de teste no aparelho:
 
-1. Instale o APK 2.0.1 por cima do atual (mesma assinatura) e abra o app.
+1. Instale o APK 2.0.2 por cima do atual (mesma assinatura) e abra o app.
    A conta standalone já conectada continua valendo.
 2. Toque em **Ligar servidor** e aceite a permissão de notificações. Deve
    aparecer a notificação fixa "PhotoHub rodando".
