@@ -31,6 +31,33 @@ import java.util.concurrent.Semaphore;
 final class PortalServer {
 
     static final int PORT = 8787;
+    /** Última porta tentada no fallback (8787..8797). */
+    static final int PORT_MAX = 8797;
+
+    // Estado real do socket, lido pela UI e pelo túnel. Nunca inferir
+    // "ligado" da preferência: se o bind falhar (ex.: Termux ocupando a
+    // 8787), activePort fica 0 e bindError guarda o motivo.
+    private static volatile int activePort = 0;
+    private static volatile String bindError = "";
+
+    static boolean isPortalRunning() {
+        return activePort > 0;
+    }
+
+    /** Porta real do portal; antes de abrir, a preferida (8787). */
+    static int port() {
+        int p = activePort;
+        return p > 0 ? p : PORT;
+    }
+
+    static boolean usingFallbackPort() {
+        int p = activePort;
+        return p > 0 && p != PORT;
+    }
+
+    static String bindError() {
+        return bindError;
+    }
 
     private static final Set<String> MEDIA = new HashSet<>(Arrays.asList(
             ("avif bmp gif heic heif ico jpg jpeg png tif tiff webp dng cr2 cr3 nef arw "
@@ -53,15 +80,39 @@ final class PortalServer {
 
     synchronized void start() throws Exception {
         if (running) return;
-        serverSocket = new ServerSocket(PORT);
-        running = true;
-        acceptThread = new Thread(this::acceptLoop, "photohub-portal");
-        acceptThread.setDaemon(true);
-        acceptThread.start();
+        Exception last = null;
+        for (int p = PORT; p <= PORT_MAX; p++) {
+            try {
+                serverSocket = new ServerSocket(p);
+                activePort = p;
+                bindError = "";
+                running = true;
+                acceptThread = new Thread(this::acceptLoop, "photohub-portal");
+                acceptThread.setDaemon(true);
+                acceptThread.start();
+                return;
+            } catch (Exception e) {
+                // Porta ocupada (ex.: servidor do Termux na 8787): tenta a
+                // próxima. Qualquer outro erro também tenta, e o último
+                // fica registrado para a UI mostrar.
+                last = e;
+                serverSocket = null;
+            }
+        }
+        activePort = 0;
+        bindError = "Não consegui abrir o portal nas portas " + PORT + "–"
+                + PORT_MAX + (last != null
+                        ? ": " + last.getClass().getSimpleName() + " "
+                                + last.getMessage()
+                        : "")
+                + ". Feche o que estiver usando essas portas (ex.: servidor "
+                + "do Termux) e ligue de novo.";
+        throw last != null ? last : new IllegalStateException(bindError);
     }
 
     synchronized void stop() {
         running = false;
+        activePort = 0;
         try {
             if (serverSocket != null) serverSocket.close();
         } catch (Exception ignored) {

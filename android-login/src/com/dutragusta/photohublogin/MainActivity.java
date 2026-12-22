@@ -297,7 +297,8 @@ public class MainActivity extends Activity {
         column.addView(text("Servidor PhotoHub (sem Termux)", 18, true));
         column.addView(text(
                 "Este aparelho vira o servidor: portal de convidados na porta "
-                        + PortalServer.PORT + ", fila de envio e álbuns no Google "
+                        + PortalServer.PORT + " (ou a próxima livre), fila de "
+                        + "envio e álbuns no Google "
                         + "Fotos. Gere um link, mande para a pessoa e ela sobe as "
                         + "fotos pelo navegador. O aparelho precisa ficar ligado, "
                         + "na tomada e com internet.",
@@ -354,8 +355,8 @@ public class MainActivity extends Activity {
                         new String[]{Manifest.permission.POST_NOTIFICATIONS}, 7);
             }
             HubService.start(this);
-            statusView.setText("Servidor ligando… portal na porta "
-                    + PortalServer.PORT + ".");
+            statusView.setText("Servidor ligando… o status acima mostra a "
+                    + "porta real quando o portal abrir.");
         }
         handler.postDelayed(this::refreshPanel, 800);
     }
@@ -365,11 +366,28 @@ public class MainActivity extends Activity {
             TunnelManager.stop();
             statusView.setText("Túnel público desligado. Links só funcionam "
                     + "na rede local.");
+        } else if (!PortalServer.isPortalRunning()) {
+            // O túnel precisa da porta real do portal: liga o servidor e
+            // só chama o cloudflared depois que o socket abrir.
+            HubService.start(this);
+            statusView.setText("Ligando o servidor primeiro… o túnel entra "
+                    + "em seguida, na porta real do portal.");
+            handler.postDelayed(() -> {
+                if (PortalServer.isPortalRunning()
+                        && !TunnelManager.isRunning()
+                        && !TunnelManager.isStarting()) {
+                    String error = TunnelManager.start(this);
+                    statusView.setText(error != null ? error
+                            : "Ligando túnel público… a URL aparece no "
+                                    + "status do servidor.");
+                }
+                refreshPanel();
+            }, 2000);
         } else {
-            if (!HubService.preferenceOn(this)) HubService.start(this);
             String error = TunnelManager.start(this);
             statusView.setText(error != null ? error
-                    : "Ligando túnel público… a URL aparece aqui em alguns segundos.");
+                    : "Ligando túnel público… a URL aparece no status do "
+                            + "servidor em alguns segundos.");
         }
         handler.postDelayed(this::refreshPanel, 1500);
     }
@@ -400,10 +418,15 @@ public class MainActivity extends Activity {
         String url = linkUrl(link);
         copyText(url);
         statusView.setText("Link criado e copiado:\n" + url
-                + (TunnelManager.publicUrl().isEmpty()
-                        ? "\n\nSem túnel, ele só abre na mesma rede Wi-Fi. "
-                                + "Ligue o túnel público para mandar para "
-                                + "qualquer pessoa." : ""));
+                + (!PortalServer.isPortalRunning()
+                        ? "\n\n⚠️ O portal não está aberto agora, então o "
+                                + "link ainda não abre. Ligue o servidor e "
+                                + "confira a porta no status."
+                        : TunnelManager.publicUrl().isEmpty()
+                                ? "\n\nSem túnel, ele só abre na mesma rede "
+                                        + "Wi-Fi. Ligue o túnel público para "
+                                        + "mandar para qualquer pessoa."
+                                : ""));
         refreshPanel();
     }
 
@@ -411,7 +434,8 @@ public class MainActivity extends Activity {
         String tunnel = TunnelManager.publicUrl();
         if (!tunnel.isEmpty()) return tunnel;
         String ip = localIp();
-        return "http://" + (ip.isEmpty() ? "127.0.0.1" : ip) + ":" + PortalServer.PORT;
+        return "http://" + (ip.isEmpty() ? "127.0.0.1" : ip) + ":"
+                + PortalServer.port();
     }
 
     private String linkUrl(HubDb.Link link) {
@@ -449,10 +473,35 @@ public class MainActivity extends Activity {
         tunnelToggleButton.setText(tunnelOn
                 ? "Desligar túnel público" : "Ligar túnel público");
         StringBuilder status = new StringBuilder();
-        status.append(on ? "Servidor ligado · portal em " + baseUrl()
-                : "Servidor desligado.");
-        if (TunnelManager.isStarting()) status.append("\nTúnel ligando…");
-        else if (!TunnelManager.publicUrl().isEmpty()) {
+        // Estado real do socket, nunca só a preferência salva.
+        if (PortalServer.isPortalRunning()) {
+            status.append("Servidor ligado · portal em ").append(baseUrl());
+            if (PortalServer.usingFallbackPort()) {
+                status.append("\n⚠️ Porta ").append(PortalServer.PORT)
+                        .append(" ocupada (Termux rodando?), usando ")
+                        .append(PortalServer.port())
+                        .append(". Os links já saem com a porta certa.");
+            }
+        } else if (on && HubService.isRunning()
+                && !HubService.portalError().isEmpty()) {
+            status.append("⚠️ Servidor ligado, mas o portal NÃO abriu:\n")
+                    .append(HubService.portalError());
+        } else if (on) {
+            status.append("Servidor ligando…");
+        } else {
+            status.append("Servidor desligado.");
+        }
+        if (TunnelManager.isStarting()) {
+            status.append("\nTúnel ligando… (")
+                    .append(TunnelManager.startingSeconds()).append("s)");
+            String tail = TunnelManager.outputTail().trim();
+            if (!tail.isEmpty()) {
+                if (tail.length() > 600) {
+                    tail = tail.substring(tail.length() - 600);
+                }
+                status.append("\n").append(tail);
+            }
+        } else if (!TunnelManager.publicUrl().isEmpty()) {
             status.append("\nTúnel público: ").append(TunnelManager.publicUrl());
         } else if (!TunnelManager.lastError().isEmpty()) {
             status.append("\n").append(TunnelManager.lastError());

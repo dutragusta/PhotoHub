@@ -12,20 +12,26 @@ import java.util.regex.Pattern;
 
 /**
  * Túnel público via cloudflared embutido (quick tunnel, sem conta):
- * `tunnel --no-autoupdate --url http://127.0.0.1:8787`. Captura a URL
- * https://*.trycloudflare.com da saída do processo. A URL muda a cada
- * vez que o túnel liga (limitação do quick tunnel gratuito).
+ * `tunnel --no-autoupdate --url http://127.0.0.1:<porta real do portal>`.
+ * Captura a URL https://*.trycloudflare.com da saída do processo. A URL
+ * muda a cada vez que o túnel liga (limitação do quick tunnel gratuito).
+ * As últimas linhas de saída ficam em outputTail() para diagnóstico na UI;
+ * 60s sem URL vira erro visível e o processo é encerrado.
  */
 final class TunnelManager {
 
     private static final Pattern URL_PATTERN =
             Pattern.compile("https://[a-z0-9-]+\\.trycloudflare\\.com");
 
+    private static final long START_TIMEOUT_MS = 60000;
+
     private static Process process;
     private static volatile String publicUrl = "";
     private static volatile String lastError = "";
+    private static volatile String outputTail = "";
     private static volatile boolean starting;
     private static volatile boolean intentionalStop;
+    private static volatile long startedAtMs;
 
     private TunnelManager() {
     }
@@ -51,9 +57,25 @@ final class TunnelManager {
         return starting;
     }
 
+    /** Últimas linhas da saída do cloudflared (diagnóstico na UI). */
+    static String outputTail() {
+        return outputTail;
+    }
+
+    static long startingSeconds() {
+        return starting ? (System.currentTimeMillis() - startedAtMs) / 1000 : 0;
+    }
+
     /** Liga o túnel em segundo plano; a URL aparece em publicUrl(). */
     static synchronized String start(Context context) {
         if (isRunning()) return null;
+        if (!PortalServer.isPortalRunning()) {
+            return "O portal ainda não está aberto"
+                    + (PortalServer.bindError().isEmpty() ? "."
+                            : ": " + PortalServer.bindError())
+                    + " Ligue o servidor, espere o portal abrir e só então "
+                    + "ligue o túnel.";
+        }
         File binary = binary(context);
         if (!binary.exists()) {
             return "Este APK não traz o cloudflared embutido "
@@ -62,12 +84,14 @@ final class TunnelManager {
         }
         publicUrl = "";
         lastError = "";
+        outputTail = "";
         starting = true;
         intentionalStop = false;
+        startedAtMs = System.currentTimeMillis();
         try {
             ProcessBuilder builder = new ProcessBuilder(
                     binary.getAbsolutePath(), "tunnel", "--no-autoupdate",
-                    "--url", "http://127.0.0.1:" + PortalServer.PORT);
+                    "--url", "http://127.0.0.1:" + PortalServer.port());
             builder.environment().put("HOME", context.getFilesDir().getAbsolutePath());
             builder.environment().put("TMPDIR", context.getCacheDir().getAbsolutePath());
             builder.redirectErrorStream(true);
@@ -76,12 +100,45 @@ final class TunnelManager {
             Thread reader = new Thread(() -> readOutput(process), "photohub-tunel");
             reader.setDaemon(true);
             reader.start();
+            Thread watchdog = new Thread(() -> watchTimeout(process),
+                    "photohub-tunel-timeout");
+            watchdog.setDaemon(true);
+            watchdog.start();
             return null;
         } catch (Exception e) {
             starting = false;
             lastError = "Não consegui iniciar o cloudflared: "
                     + e.getClass().getSimpleName() + " " + e.getMessage();
             return lastError;
+        }
+    }
+
+    /** 60s sem URL: erro visível com a saída e processo encerrado. */
+    private static void watchTimeout(Process running) {
+        try {
+            Thread.sleep(START_TIMEOUT_MS);
+        } catch (InterruptedException ignored) {
+            return;
+        }
+        synchronized (TunnelManager.class) {
+            if (process != running || !starting || !publicUrl.isEmpty()
+                    || intentionalStop) {
+                return;
+            }
+            starting = false;
+            String detail = outputTail.trim();
+            if (detail.length() > 800) {
+                detail = detail.substring(detail.length() - 800);
+            }
+            lastError = "O túnel não subiu em 60s (sem URL do "
+                    + "trycloudflare.com). Última saída do cloudflared:"
+                    + (detail.isEmpty() ? " (nenhuma)" : "\n" + detail);
+            process = null;
+        }
+        running.destroy();
+        try {
+            if (!running.waitFor(3, TimeUnit.SECONDS)) running.destroyForcibly();
+        } catch (Exception ignored) {
         }
     }
 
@@ -101,6 +158,7 @@ final class TunnelManager {
                     if (tail.length() > 4000) {
                         tail.delete(0, tail.length() - 4000);
                     }
+                    outputTail = tail.toString();
                 }
             }
         } catch (Exception ignored) {

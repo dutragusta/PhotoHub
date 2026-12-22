@@ -30,6 +30,18 @@ public class HubService extends Service {
     private PortalServer portal;
     private PowerManager.WakeLock wakeLock;
 
+    private static volatile boolean running;
+    private static volatile String portalError = "";
+
+    /** Serviço vivo de verdade (não é a preferência salva). */
+    static boolean isRunning() {
+        return running;
+    }
+
+    static String portalError() {
+        return portalError;
+    }
+
     static boolean preferenceOn(Context context) {
         return context.getSharedPreferences(PREFS, MODE_PRIVATE)
                 .getBoolean(PREF_SERVER_ON, false);
@@ -59,6 +71,21 @@ public class HubService extends Service {
     public void onCreate() {
         super.onCreate();
         createChannel();
+        running = true;
+        portalError = "";
+        // Sobe portal e fila ANTES da notificação, para o texto dela já
+        // refletir a porta real (ou o erro de bind).
+        HubEngine.get(this).start();
+        portal = new PortalServer(this);
+        try {
+            portal.start();
+        } catch (Exception e) {
+            portalError = PortalServer.bindError();
+            if (portalError.isEmpty()) {
+                portalError = "Portal não abriu: "
+                        + e.getClass().getSimpleName() + " " + e.getMessage();
+            }
+        }
         Notification notification = buildNotification();
         if (Build.VERSION.SDK_INT >= 34) {
             // specialUse: sem o limite de horas do tipo dataSync, o servidor
@@ -75,14 +102,6 @@ public class HubService extends Service {
                 "photohub:servidor");
         wakeLock.setReferenceCounted(false);
         wakeLock.acquire();
-        HubEngine.get(this).start();
-        portal = new PortalServer(this);
-        try {
-            portal.start();
-        } catch (Exception e) {
-            // Porta ocupada (ex.: Termux rodando o portal): a fila continua,
-            // mas o portal não sobe; a UI mostra o estado pelo serviço.
-        }
     }
 
     @Override
@@ -97,6 +116,7 @@ public class HubService extends Service {
 
     @Override
     public void onDestroy() {
+        running = false;
         if (portal != null) portal.stop();
         HubEngine.get(this).stop();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
@@ -132,8 +152,10 @@ public class HubService extends Service {
                 : new Notification.Builder(this);
         return builder
                 .setContentTitle("PhotoHub rodando")
-                .setContentText("Portal na porta " + PortalServer.PORT
-                        + " · fila de envio ativa")
+                .setContentText(PortalServer.isPortalRunning()
+                        ? "Portal na porta " + PortalServer.port()
+                                + " · fila de envio ativa"
+                        : "⚠️ Portal não abriu — abra o app para ver o erro")
                 .setSmallIcon(android.R.drawable.stat_sys_upload)
                 .setContentIntent(openIntent)
                 .setOngoing(true)

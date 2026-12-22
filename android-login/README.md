@@ -165,7 +165,7 @@ fase 2 (login standalone → foto de teste → conferir o álbum **PhotoHub
 Standalone** no Google Fotos). O token do teste anterior já foi consumido/
 expirou; é só entrar de novo.
 
-### Servidor completo no APK (`2.0`, versionCode 5)
+### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.1`, versionCode 6)
 
 Confirmado no Moto G9 Play com o `1.3-proto`: login standalone e foto de
 teste fecharam o ciclo — álbum **PhotoHub Standalone** criado, qualidade
@@ -177,7 +177,11 @@ dentro do app, sem Termux:
   `BootReceiver` que religa o servidor após reiniciar o aparelho se ele
   estava ligado. Botões **Ligar/Desligar servidor** na tela inicial.
 - **Portal de convidados** (`PortalServer`, ServerSocket puro, sem
-  biblioteca): escuta em `0.0.0.0:8787` e replica a API do `server.mjs` —
+  biblioteca): escuta em `0.0.0.0:8787` (fallback automático para
+  8788–8797 se a porta estiver ocupada, ex.: servidor do Termux rodando no
+  mesmo aparelho — a UI avisa e os links/túnel usam a porta real; se
+  nenhuma abrir, o erro de bind aparece na tela, nunca um "ligado" falso)
+  e replica a API do `server.mjs` —
   `GET /`, `/app.js`, `/style.css` (assets copiados da raiz do repo no
   build, `MODE_HERE=portal`) e `POST /info`, `/start`, `/part` (partes de
   2 MiB com retomada por offset), `/status`, com os mesmos headers
@@ -201,40 +205,45 @@ dentro do app, sem Termux:
   link**, **Compartilhar** (Intent) e **Revogar**, listar recebimentos
   recentes com estado (e Confirmar backup/Reenviar quando aplicável) e
   mostrar a conta standalone conectada, com aviso se não houver.
-- **Túnel público** (`TunnelManager`): cloudflared oficial linux/arm64
-  embutido como `libcloudflared.so` (versão fixa e SHA-256 conferido pelo
-  `build-cloudflared.sh`). **Ligar túnel público** executa
-  `tunnel --no-autoupdate --url http://127.0.0.1:8787`, captura a URL
+- **Túnel público** (`TunnelManager`): cloudflared compilado do fonte
+  oficial (tag fixa) com cgo+NDK pelo `build-cloudflared.sh` — o binário
+  oficial estático/sem cgo falhava de DNS no Android, mesmo problema do
+  gotohp no `1.2-proto` — embutido como `libcloudflared.so`. **Ligar túnel
+  público** executa `tunnel --no-autoupdate --url
+  http://127.0.0.1:<porta real do portal>`, captura a URL
   `https://*.trycloudflare.com` da saída e passa a usá-la como base dos
   links; **Desligar** mata o processo. A URL do quick tunnel muda a cada
-  vez que o túnel liga. Atenção: o binário oficial é estático/sem cgo, então
-  o comportamento de DNS dele no Android ainda precisa ser confirmado no
-  aparelho; se falhar por DNS (mesmo problema do gotohp no `1.2-proto`), a
-  alternativa é compilar o cloudflared do fonte com cgo+NDK, como o
-  `build-gotohp.sh` faz.
+  vez que o túnel liga. As últimas linhas de saída do cloudflared aparecem
+  no status do painel e 60s sem URL vira erro visível com a saída (nada de
+  "ligando…" para sempre). Nuance conhecido: a descoberta de edge começa
+  com uma consulta SRV que no Go usa sempre o resolver puro; sem
+  `/etc/resolv.conf` ela falha e o cloudflared cai para o fallback
+  DNS-over-TLS em `1.1.1.1:853` (pode demorar alguns segundos e depende de
+  a rede permitir saída TCP/853); o cgo conserta a resolução dos hosts
+  seguintes via DNS do sistema.
 
-Compilar a 2.0:
+Compilar a 2.0.1:
 
 ```bash
 bash build-gotohp.sh       # libgotohp.so (cgo+NDK)
-bash build-cloudflared.sh  # libcloudflared.so (oficial, checksum conferido)
+bash build-cloudflared.sh  # libcloudflared.so (fonte oficial, cgo+NDK)
 bash build-apk.sh          # assets do portal + os dois binários, sem compressão
 ```
 
-O APK fica em ~56 MB (gotohp ~20 MB + cloudflared ~37 MB), só arm64. O fluxo
+O APK fica em ~48 MB (gotohp ~20 MB + cloudflared ~28 MB), só arm64. O fluxo
 Termux (senha do painel + **Entrar com Google**) e os botões standalone de
 teste continuam funcionando como antes.
 
 Roteiro de teste no aparelho:
 
-1. Instale o APK 2.0 por cima do atual (mesma assinatura) e abra o app.
+1. Instale o APK 2.0.1 por cima do atual (mesma assinatura) e abra o app.
    A conta standalone já conectada continua valendo.
 2. Toque em **Ligar servidor** e aceite a permissão de notificações. Deve
    aparecer a notificação fixa "PhotoHub rodando".
 3. Toque em **Ligar túnel público** e aguarde a URL
-   `https://*.trycloudflare.com` aparecer no painel. Se aparecer erro de
-   DNS, anote a mensagem — é o ponto ainda não confirmado do cloudflared
-   oficial no Android.
+   `https://*.trycloudflare.com` aparecer no painel (pode levar alguns
+   segundos pelo fallback de DNS). Se der erro, a saída do cloudflared
+   aparece no status — anote a mensagem.
 4. Crie um link (ex.: título "Teste", 1 dia, 1 GiB). O link já sai copiado,
    com a URL do túnel (ou o IP local, sem túnel).
 5. Abra o link em outro aparelho (ou no iPhone, fora do Wi-Fi de casa se o

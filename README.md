@@ -2,7 +2,7 @@
 
 Portal de recebimento privado por convite. O Node.js roda no Termux e usa SQLite integrado. O adaptador chama o gotohp-cli em Debian ARM64 via PRoot, que executa programas Linux no Android sem root. O pacote contém o código do PhotoHub. O CLI é um projeto independente baixado e compilado no aparelho.
 
-## Modo standalone: tudo no APK, sem Termux (2.0)
+## Modo standalone: tudo no APK, sem Termux (2.0.1)
 
 A partir da versão 2.0, o app Android (`android-login/`) também roda o
 PhotoHub inteiro sozinho, sem Termux/proot/Debian: portal de convidados,
@@ -13,11 +13,14 @@ são separados.
 
 Uso rápido:
 
-1. Instale o APK 2.0 no aparelho servidor (ex.: Moto G9 Play), abra o app e
+1. Instale o APK 2.0.1 no aparelho servidor (ex.: Moto G9 Play), abra o app e
    toque em **Entrar com Google (standalone)** para conectar a conta dedicada.
 2. Toque em **Ligar servidor** (notificação fixa "PhotoHub rodando"; o
    aparelho precisa ficar ligado, na tomada e com internet) e aceite a
-   permissão de notificações.
+   permissão de notificações. O status mostra a porta real do portal
+   (8787, ou a próxima livre até 8797 se ela estiver ocupada — ex.: servidor
+   do Termux ainda rodando; nesse caso o app avisa e os links já saem com a
+   porta certa). Se o portal não abrir, o erro aparece na tela.
 3. Para receber de fora da rede local, toque em **Ligar túnel público** e
    aguarde a URL `https://*.trycloudflare.com` (quick tunnel gratuito; a URL
    muda a cada vez que o túnel religa). Sem túnel, os links só abrem na mesma
@@ -32,10 +35,7 @@ Uso rápido:
 
 Detalhes de implementação, compilação (`build-gotohp.sh`,
 `build-cloudflared.sh`, `build-apk.sh`), roteiro de teste completo e
-limitações em [`android-login/README.md`](android-login/README.md). Ponto
-ainda a confirmar no aparelho: o cloudflared oficial embutido é
-estático/sem cgo; se o túnel falhar por DNS no Android, a alternativa é
-compilá-lo do fonte com cgo+NDK, como o gotohp.
+limitações em [`android-login/README.md`](android-login/README.md).
 
 ## Passo a passo completo (do zero ao primeiro upload)
 
