@@ -38,7 +38,8 @@ async function dashboard(url='dashboard',args={}){
  const value=d.base+'/#'+l.id
  try{await navigator.clipboard.writeText(value);$('error').textContent='Link copiado'}catch{prompt('Copie o link',value)}
  }),button('Revogar',()=>confirm('Encerrar os envios deste link? Ele vai para Links encerrados.')&&dashboard('revoke',{id:l.id})))
- else r.append(button('Reativar',()=>dashboard('reactivate',{id:l.id})),
+ if(active&&validShareUrl(l.share_url))r.append(shareAnchor(validShareUrl(l.share_url),'Ver álbum compartilhado','soft share-link'))
+ if(!active)r.append(button('Reativar',()=>dashboard('reactivate',{id:l.id})),
  button('Excluir',()=>confirm('Excluir este link definitivamente? Os arquivos já recebidos não são apagados.')&&dashboard('delete-link',{id:l.id})))
  }
  if(!$('links').children.length)$('links').append(el('p','Nenhum link ativo.'))
@@ -104,39 +105,258 @@ function deviceInfo(){
 // Uploads persistem após atualizar a página: guardamos id/nome/tamanho por
 // link e recriamos os cards consultando /status.
 const uploadsKey='ph-uploads:'+link
+const THUMB_MAX_CHARS=60000
+function validThumb(t){return typeof t==='string'&&t.length<=THUMB_MAX_CHARS&&/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(t)}
 function savedUploads(){
  try{
  const list=JSON.parse(localStorage.getItem(uploadsKey)||'[]')
  const cutoff=Date.now()-30*86400000
- return Array.isArray(list)?list.filter(x=>x&&x.id&&x.ts>cutoff):[]
+ if(!Array.isArray(list))return[]
+ return list.filter(x=>x&&x.id&&x.ts>cutoff).map(x=>validThumb(x.thumb)?x:{...x,thumb:undefined})
  }catch{return[]}
 }
 function storeUploads(list){
- try{localStorage.setItem(uploadsKey,JSON.stringify(list))}catch{}
+ // Miniaturas ocupam espaço: se estourar a quota do localStorage, remove as
+ // miniaturas mais antigas (depois todas) e tenta de novo. Nunca quebra o
+ // upload por causa da miniatura.
+ let attempt=list
+ for(;;){
+ try{localStorage.setItem(uploadsKey,JSON.stringify(attempt));return}catch{}
+ const idx=attempt.findIndex(x=>x.thumb)
+ if(idx<0)return
+ attempt=attempt.map((x,i)=>i===idx?{...x,thumb:undefined}:x)
+ }
 }
 function rememberUpload(entry){
+ const previous=savedUploads().find(x=>x.id===entry.id)
  const list=savedUploads().filter(x=>x.id!==entry.id)
- list.push(entry);storeUploads(list)
+ list.push({thumb:previous?.thumb,...entry,thumb:entry.thumb||previous?.thumb});storeUploads(list)
+}
+function updateUploadThumb(id,thumb){
+ if(!id||!validThumb(thumb))return
+ const list=savedUploads()
+ const entry=list.find(x=>x.id===id)
+ if(entry&&entry.thumb!==thumb){entry.thumb=thumb;storeUploads(list)}
 }
 function forgetUpload(id){storeUploads(savedUploads().filter(x=>x.id!==id))}
 const cards=new Map()
-function uploadCard(name,size){
+
+const sessionCards=new Set()
+let portalShareUrl='',completionGuideOpen=false
+// Link do álbum compartilhado é manual (o gotohp não gera um): só https
+// válida, sem espaços, até 500 caracteres. Retorna '' quando inválido/vazio.
+function validShareUrl(value){
+ if(typeof value!=='string')return ''
+ const url=value.trim()
+ if(!url||url.length>500||/\s/.test(url))return ''
+ if(typeof URL==='function'){
+ try{const parsed=new URL(url);return parsed.protocol==='https:'&&parsed.hostname?url:''}catch{return ''}
+ }
+ return /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:[/?#]\S*)?$/.test(url)?url:''
+}
+function shareAnchor(url,label='Ver suas fotos no Google Fotos',cls='btn share-link'){
+ const a=el('a',label,cls);a.href=url;a.target='_blank';a.rel='noopener';return a
+}
+function finalKind(st){
+ if(['confirmado','cópia','duplicado'].includes(st.state))return 'done'
+ if(['falha','revisar','expirado'].includes(st.state))return 'problem'
+ return null
+}
+function completionSummary(list){
+ const active=list.filter(c=>c&&!c.cancelled)
+ const confirmed=active.filter(c=>c.done)
+ const problems=active.filter(c=>!c.done&&c.problem).length
+ return {total:active.length,confirmed:confirmed.length,problems,
+ pending:active.length-confirmed.length-problems,
+ confirmedBytes:confirmed.reduce((sum,c)=>sum+(Number(c.size)||0),0),
+ allDone:active.length>0&&confirmed.length===active.length}
+}
+function deleteGuide(ua=''){
+ if(/iPhone|iPad|iPod/.test(ua))return {system:'iOS',steps:[
+ 'Abra o app Fotos e toque em Selecionar.',
+ 'Marque os arquivos da lista abaixo e toque na lixeira.',
+ 'Confirme em Apagar. Para liberar o espaço já, esvazie também Álbuns → Apagados recentemente.']}
+ if(/Android/.test(ua))return {system:'Android',steps:[
+ 'Abra a Galeria ou o Google Fotos.',
+ 'Selecione os arquivos da lista abaixo (toque e segure no primeiro).',
+ 'Toque na lixeira/Excluir e confirme. No Google Fotos, esvazie também a Lixeira para liberar o espaço já.']}
+ return {system:'seu aparelho',steps:[
+ 'Abra o app de fotos/galeria do aparelho.',
+ 'Selecione os arquivos da lista abaixo.',
+ 'Apague pela lixeira/Excluir e confirme; esvazie a lixeira do app se quiser liberar o espaço já.']}
+}
+// Velocidade por janela móvel dos chunks confirmados pelo servidor.
+function createSpeedTracker(windowMs=10000){
+ const samples=[]
+ return {
+ sample(bytes,now=Date.now()){
+ samples.push({bytes,now})
+ while(samples.length>2&&now-samples[0].now>windowMs)samples.shift()
+ },
+ rate(){
+ if(samples.length<2)return 0
+ const first=samples[0],last=samples[samples.length-1]
+ const dt=(last.now-first.now)/1000
+ return dt>0&&last.bytes>first.bytes?(last.bytes-first.bytes)/dt:0
+ }}
+}
+function fmtSpeed(rate){
+ if(!(rate>0)||!Number.isFinite(rate))return ''
+ if(rate>=1e6)return (rate/1e6).toFixed(1).replace('.',',')+' MB/s'
+ return Math.max(1,Math.round(rate/1e3))+' KB/s'
+}
+function fmtEta(seconds){
+ if(!(seconds>0)||!Number.isFinite(seconds))return ''
+ if(seconds<60)return 'faltam ~'+Math.max(1,Math.ceil(seconds))+' s'
+ const totalMin=Math.max(1,Math.round(seconds/60))
+ if(totalMin<60)return 'faltam ~'+totalMin+' min'
+ const h=Math.floor(totalMin/60),m=totalMin%60
+ return 'faltam ~'+h+' h'+(m?' '+m+' min':'')
+}
+function formatUploadStatus(off,size,rate){
+ let text='Enviando · '+(size?Math.floor(off/size*100):0)+'%'
+ const speed=fmtSpeed(rate)
+ if(speed)text+=' · '+speed
+ if(rate>0&&size>off){const eta=fmtEta((size-off)/rate);if(eta)text+=' · '+eta}
+ return text
+}
+function renderSessionSpeed(){
+ const box=$('sessionSpeed');if(!box)return
+ const total=[...sessionCards].reduce((sum,c)=>sum+(!c.done&&!c.cancelled&&c.rate>0?c.rate:0),0)
+ const speed=fmtSpeed(total)
+ box.hidden=!speed
+ box.textContent=speed?'Velocidade total da sessão: '+speed:''
+}
+function updateCompletion(){
+ if(admin)return
+ const box=$('completion');if(!box||!box.replaceChildren)return
+ const list=[...sessionCards],s=completionSummary(list)
+ if(!s.confirmed&&!s.problems){box.hidden=true;box.replaceChildren();completionGuideOpen=false;return}
+ box.hidden=false;box.className='completion '+(s.allDone?'done':'partial');box.replaceChildren()
+ box.append(el('h2',s.allDone?'Tudo salvo no Google Fotos ✅':s.problems?'Nem tudo foi confirmado ainda':s.confirmed+' de '+s.total+' arquivo(s) já salvo(s)'))
+ let summary=s.confirmed+' arquivo(s) confirmado(s) · '+fmtBytes(s.confirmedBytes)
+ if(s.allDone)summary+=' · você pode liberar '+fmtBytes(s.confirmedBytes)+' no aparelho'
+ box.append(el('p',summary))
+ if(s.pending)box.append(el('p',s.pending+' arquivo(s) ainda enviando ou salvando…'))
+ if(s.problems)box.append(el('p','⚠️ '+s.problems+' arquivo(s) ainda não confirmado(s) — não apague esses do celular ainda.'))
+ const share=validShareUrl(portalShareUrl)
+ if(s.confirmed&&share)box.append(shareAnchor(share))
+ if(s.confirmed){
+ const guide=el('div','','delete-guide');guide.hidden=!completionGuideOpen
+ const info=deleteGuide(globalThis.navigator?.userAgent||'')
+ guide.append(el('p','O navegador não consegue apagar os arquivos do aparelho sozinho. Para liberar espaço, apague manualmente ('+info.system+'):'))
+ const steps=el('ol','')
+ for(const step of info.steps)steps.append(el('li',step))
+ guide.append(steps)
+ const thumbs=el('div','','delete-list')
+ for(const card of list.filter(c=>c.done&&!c.cancelled)){
+ const item=el('div','','delete-item'),src=card.thumbData||card.objectUrl
+ if(src){const img=el('img','','');img.alt='';img.src=src;item.append(img)}
+ item.append(el('span',card.name));thumbs.append(item)
+ }
+ guide.append(thumbs)
+ guide.append(button('Já apaguei',()=>{
+ for(const card of [...sessionCards].filter(c=>c.done&&!c.cancelled)){
+ if(card.id){forgetUpload(card.id);cards.delete(card.id)}
+ sessionCards.delete(card);releaseCard(card);if(card.row.remove)card.row.remove()
+ }
+ completionGuideOpen=false;updateCompletion()
+ }))
+ box.append(button('Apagar do aparelho',()=>{completionGuideOpen=!completionGuideOpen;guide.hidden=!completionGuideOpen}),guide)
+ }
+}
+// ---------- miniaturas dos cards ----------
+// Imagem exibível usa URL.createObjectURL do arquivo local (nada extra vai
+// ao servidor); vídeo mostra um frame; RAW/DNG/HEIC sem suporte e qualquer
+// erro de renderização caem para um ícone com o tipo do arquivo. Uma
+// miniatura pequena em canvas (~160px, JPEG com teto de tamanho) fica no
+// registro local do upload para o card restaurado após atualizar a página
+// continuar com imagem.
+const THUMB_IMAGE_EXT=new Set(['jpg','jpeg','png','webp','gif','avif','bmp','ico','heic','heif'])
+const THUMB_VIDEO_EXT=new Set(['mp4','mov','m4v','webm','3gp','3g2','mkv','avi','mpg','mpeg','wmv','mts','m2ts','ts'])
+function fileExt(name){return (String(name).split('.').pop()||'').toLowerCase()}
+function thumbIcon(card,label){
+ if(card.objectUrl){try{globalThis.URL?.revokeObjectURL(card.objectUrl)}catch{}card.objectUrl=null}
+ card.thumb.replaceChildren(el('span',label))
+}
+function captureThumb(card,source,width,height){
+ try{
+ if(!width||!height)return
+ for(const [side,quality] of [[160,.72],[112,.62],[80,.55]]){
+ const canvas=document.createElement('canvas')
+ canvas.width=canvas.height=side
+ const scale=Math.max(side/width,side/height)
+ const w=width*scale,h=height*scale
+ const ctx=canvas.getContext('2d')
+ if(!ctx)return
+ ctx.drawImage(source,(side-w)/2,(side-h)/2,w,h)
+ const data=canvas.toDataURL('image/jpeg',quality)
+ if(validThumb(data)){
+ card.thumbData=data
+ if(card.id)updateUploadThumb(card.id,data)
+ return
+ }
+ }
+ }catch{}
+}
+function attachThumb(card,file,savedThumb){
+ if(savedThumb&&validThumb(savedThumb)){
+ const img=el('img','','');img.alt='';img.src=savedThumb
+ card.thumbData=savedThumb;card.thumb.replaceChildren(img);return
+ }
+ if(!file)return
+ const ext=fileExt(file.name||card.name),type=file.type||''
+ const isImage=THUMB_IMAGE_EXT.has(ext)||type.startsWith('image/')
+ const isVideo=!isImage&&(THUMB_VIDEO_EXT.has(ext)||type.startsWith('video/'))
+ if(!isImage&&!isVideo){thumbIcon(card,(ext||'arquivo').toUpperCase().slice(0,5));return}
+ if(!globalThis.URL?.createObjectURL){thumbIcon(card,isVideo?'▶':'IMG');return}
+ try{card.objectUrl=URL.createObjectURL(file)}catch{thumbIcon(card,isVideo?'▶':'IMG');return}
+ if(isImage){
+ const img=el('img','','');img.alt=''
+ img.onload=()=>captureThumb(card,img,img.naturalWidth,img.naturalHeight)
+ img.onerror=()=>thumbIcon(card,(ext||'img').toUpperCase().slice(0,5))
+ img.src=card.objectUrl
+ card.thumb.replaceChildren(img)
+ }else{
+ const video=el('video','','')
+ video.muted=true;video.playsInline=true;video.preload='metadata'
+ video.onloadeddata=()=>{
+ const target=Math.min(.1,(video.duration||0)/2)
+ if(target>0){try{video.currentTime=target;return}catch{}}
+ captureThumb(card,video,video.videoWidth,video.videoHeight)
+ }
+ video.onseeked=()=>captureThumb(card,video,video.videoWidth,video.videoHeight)
+ video.onerror=()=>thumbIcon(card,'▶')
+ video.src=card.objectUrl
+ card.thumb.replaceChildren(video)
+ }
+}
+function releaseCard(card){
+ if(card?.objectUrl){try{globalThis.URL?.revokeObjectURL(card.objectUrl)}catch{}card.objectUrl=null}
+}
+function uploadCard(name,size,file,savedThumb){
  const r=row('uploads',name,'Preparando…'),status=r.querySelector('em'),bar=el('progress','')
+ r.className='row upload-row'
  bar.max=size||1;bar.value=0;r.firstChild.append(bar)
- const card={row:r,status,bar,cancel:null,id:null,cancelled:false,controller:null}
+ const thumb=el('div','','thumb');thumb.setAttribute?.('aria-hidden','true')
+ thumb.append(el('span','…'))
+ if(r.insertBefore)r.insertBefore(thumb,r.firstChild);else r.prepend?.(thumb)
+ const card={row:r,status,bar,thumb,name,size:size||0,done:false,problem:false,rate:0,cancel:null,id:null,cancelled:false,controller:null,objectUrl:null,thumbData:null}
+ attachThumb(card,file,savedThumb)
  const cancel=button('Cancelar',()=>cancelUpload(card))
  card.cancel=cancel;r.append(cancel)
+ sessionCards.add(card);updateCompletion()
  return card
 }
 async function cancelUpload(card){
- card.cancelled=true
+ card.cancelled=true;card.rate=0;renderSessionSpeed()
  if(card.controller)card.controller.abort()
- if(!card.id){card.status.textContent='Cancelado';card.cancel.hidden=true;return}
+ if(!card.id){card.status.textContent='Cancelado';card.cancel.hidden=true;updateCompletion();return}
  try{
  await api('cancel',{},card.id)
  forgetUpload(card.id)
  card.status.textContent='Cancelado — o arquivo não foi salvo.'
- card.bar.value=0;card.cancel.hidden=true
+ card.bar.value=0;card.cancel.hidden=true;updateCompletion()
  }catch(e){
  if(e.status===409){card.cancelled=false;card.status.textContent=e.message;card.cancel.hidden=true;confirmSaved(card)}
  else card.status.textContent='Não consegui cancelar agora ('+e.message+'). Tente de novo.'
@@ -156,12 +376,16 @@ async function confirmSaved(card){
  while(Date.now()<deadline&&!card.cancelled){
  let st
  try{st=await api('status',{},card.id)}catch(e){
- if(e.status===404){forgetUpload(card.id);card.status.textContent='Este envio não existe mais no PhotoHub.';card.cancel.hidden=true;return}
- if(e.status===403){card.status.textContent='O link expirou antes da confirmação — não apague ainda e fale com quem criou o link.';card.cancel.hidden=true;return}
+ if(e.status===404){forgetUpload(card.id);card.problem=true;card.status.textContent='Este envio não existe mais no PhotoHub.';card.cancel.hidden=true;updateCompletion();return}
+ if(e.status===403){card.problem=true;card.status.textContent='O link expirou antes da confirmação — não apague ainda e fale com quem criou o link.';card.cancel.hidden=true;updateCompletion();return}
  await sleep(3000);continue
  }
+ if(st.size)card.size=st.size
  const done=finalMessage(st)
- if(done){card.status.textContent=done;card.bar.value=card.bar.max;card.cancel.hidden=true;return}
+ if(done){
+ card.done=finalKind(st)==='done';card.problem=!card.done
+ card.status.textContent=done;card.bar.value=card.bar.max;card.cancel.hidden=true;updateCompletion();return
+ }
  if(st.state==='recebendo'){
  card.bar.value=st.off||0
  card.status.textContent='Envio interrompido — selecione o mesmo arquivo para retomar, ou cancele.'
@@ -171,11 +395,12 @@ async function confirmSaved(card){
  }
  await sleep(3000)
  }
- if(!card.cancelled)card.status.textContent='Ainda salvando… não apague do celular até confirmar com quem criou o link.'
+ if(!card.cancelled){card.problem=true;card.status.textContent='Ainda salvando… não apague do celular até confirmar com quem criou o link.';updateCompletion()}
 }
 async function upload(f,chunk,card){
- card=card||uploadCard(f.name,f.size)
- card.bar.max=f.size
+ card=card||uploadCard(f.name,f.size,f)
+ if(!card.objectUrl&&!card.thumbData)attachThumb(card,f)
+ card.bar.max=f.size;card.size=f.size;card.done=false;card.problem=false;updateCompletion()
  const {status,bar}=card
  try{
  const cache=JSON.stringify([link,f.name,f.size,f.lastModified])
@@ -208,13 +433,14 @@ async function upload(f,chunk,card){
  id=(await api('start',{name:f.name,size:f.size,...deviceInfo()})).id
  card.id=id;localStorage.setItem(cache,JSON.stringify({id,hashes}))
  }
- const previous=cards.get(id);if(previous&&previous!==card&&previous.row.remove)previous.row.remove()
+ const previous=cards.get(id);if(previous&&previous!==card){sessionCards.delete(previous);releaseCard(previous);if(previous.row.remove)previous.row.remove()}
  cards.set(id,card)
- rememberUpload({id,name:f.name,size:f.size,ts:Date.now()})
+ rememberUpload({id,name:f.name,size:f.size,ts:Date.now(),thumb:card.thumbData||undefined})
+ const tracker=createSpeedTracker();tracker.sample(off);card.rate=0
  let failures=0
  while(off<f.size){
  if(card.cancelled)throw Object.assign(Error('Cancelado'),{cancelled:true})
- status.textContent='Enviando · '+Math.floor(off/f.size*100)+'%'
+ status.textContent=formatUploadStatus(off,f.size,card.rate)
  try{
  hashes[off/chunk]=await signature(off)
  localStorage.setItem(cache,JSON.stringify({id,hashes}))
@@ -228,13 +454,17 @@ async function upload(f,chunk,card){
  try{off=(await api('status',{},id)).off}catch{}
  }
  bar.value=off
+ tracker.sample(off);card.rate=tracker.rate();renderSessionSpeed()
+ if(off<f.size&&!card.cancelled)status.textContent=formatUploadStatus(off,f.size,card.rate)
  }
+ card.rate=0;renderSessionSpeed()
  localStorage.removeItem(cache);bar.value=f.size;status.textContent='Recebido pelo PhotoHub · salvando no Google Fotos…'
  confirmSaved(card).catch(()=>{}) // não segura a vaga: próximo arquivo já sobe
  }catch(e){
- if(e.cancelled||card.cancelled){status.textContent='Cancelado — o arquivo não foi salvo.';card.cancel.hidden=true;return}
- status.textContent=e.message
- card.row.append(button('Tentar novamente',()=>{if(card.row.remove)card.row.remove();enqueue([f],chunk)}))
+ card.rate=0;renderSessionSpeed()
+ if(e.cancelled||card.cancelled){status.textContent='Cancelado — o arquivo não foi salvo.';card.cancel.hidden=true;updateCompletion();return}
+ card.problem=true;status.textContent=e.message;updateCompletion()
+ card.row.append(button('Tentar novamente',()=>{sessionCards.delete(card);releaseCard(card);if(card.row.remove)card.row.remove();enqueue([f],chunk)}))
  }
 }
 // Até 3 arquivos subindo ao mesmo tempo (chunks sequenciais por arquivo);
@@ -246,22 +476,24 @@ function pumpUploads(){
  const next=pendingUploads.shift()
  activeUploads++
  upload(next.file,next.chunk,next.card).catch(()=>{}).finally(()=>{
- activeUploads--;pumpUploads()
+ activeUploads--;renderSessionSpeed();pumpUploads()
  })
  }
 }
 function enqueue(files,chunk){
  for(const f of files){
- const card=uploadCard(f.name,f.size)
+ const card=uploadCard(f.name,f.size,f)
  card.status.textContent='Na fila…'
  pendingUploads.push({file:f,chunk,card})
  }
  pumpUploads()
 }
 function restoreUploads(){
- for(const entry of savedUploads()){
+ const saved=savedUploads()
+ storeUploads(saved) // limpa registros/miniaturas com mais de 30 dias
+ for(const entry of saved){
  if(cards.has(entry.id))continue
- const card=uploadCard(entry.name,entry.size)
+ const card=uploadCard(entry.name,entry.size,null,entry.thumb)
  card.id=entry.id;cards.set(entry.id,card)
  card.status.textContent='Consultando o PhotoHub…'
  confirmSaved(card)
@@ -274,7 +506,7 @@ if(admin){
  key=(await api('login',{password:$('pass').value})).key
  sessionStorage.keyPH=key;$('pass').value='';$('error').textContent='';await dashboard()
  }catch(e){error(e)}}
- $('create').onsubmit=e=>{e.preventDefault();dashboard('create',{title:$('title').value,album:$('albumName').value,days:+$('days').value,gb:+$('gb').value}).then(()=>$('create').reset()).catch(error)}
+ $('create').onsubmit=e=>{e.preventDefault();dashboard('create',{title:$('title').value,album:$('albumName').value,shareUrl:$('shareUrl')?.value||'',days:+$('days').value,gb:+$('gb').value}).then(()=>$('create').reset()).catch(error)}
  $('logout').onclick=async()=>{await api('logout');sessionStorage.removeItem('keyPH');location.reload()}
  $('prev').onclick=()=>{page--;dashboard().catch(error)}
  $('next').onclick=()=>{page++;dashboard().catch(error)}
@@ -282,7 +514,8 @@ if(admin){
  setInterval(()=>{if(key&&!document.hidden)dashboard().catch(error)},10000)
 }else{
  $('mode').textContent='Envio de arquivos'
- api('info').then(({title,album,chunk})=>{
+ api('info').then(({title,album,shareUrl,chunk})=>{
+ portalShareUrl=shareUrl||''
  $('portal').hidden=false;$('event').textContent=title
  $('album').textContent=album?'As fotos vão para o álbum “'+album+'” no Google Fotos.':'As fotos vão para a biblioteca do Google Fotos do responsável.'
  const tip=$('liveTip')

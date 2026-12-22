@@ -3,8 +3,10 @@ package com.dutragusta.photohublogin;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentUris;
 import android.content.Context;
 import android.content.ContentValues;
 import android.content.Intent;
@@ -18,6 +20,9 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PersistableBundle;
+import android.os.StatFs;
+import android.provider.DocumentsContract;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.InputType;
@@ -64,7 +69,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * App companheiro do PhotoHub: abre a tela oficial de login do Google
@@ -87,6 +95,9 @@ public class MainActivity extends Activity {
     private static final long POLL_MS = 1000;
     private static final long TIMEOUT_MS = 15 * 60 * 1000;
     private static final int PICK_TEST_FILE = 42;
+    private static final int PICK_BACKUP_GALLERY = 43;
+    private static final int PICK_BACKUP_FILES = 44;
+    private static final int DELETE_BACKUP = 45;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
@@ -103,11 +114,15 @@ public class MainActivity extends Activity {
 
     // Painel nativo do servidor standalone
     private TextView serverStatusView;
+    private TextView warningView;
+    private Button warningDismissButton;
+    private String dismissedTunnelError = "";
     private TextView accountView;
     private Button serverToggleButton;
     private Button tunnelToggleButton;
     private EditText linkTitleField;
     private EditText linkAlbumField;
+    private EditText linkShareField;
     private EditText linkDaysField;
     private EditText linkGbField;
     private LinearLayout linksLayout;
@@ -122,6 +137,38 @@ public class MainActivity extends Activity {
             handler.postDelayed(this, 5000);
         }
     };
+
+    // Backup próprio (fotos/vídeos deste aparelho na própria conta)
+    private TextView backupAccountView;
+    private EditText backupAlbumField;
+    private LinearLayout backupListLayout;
+    private TextView backupSummaryView;
+    private TextView backupStatusView;
+    private ProgressBar backupTotalBar;
+    private Button backupPickGalleryButton;
+    private Button backupPickFilesButton;
+    private Button backupStartButton;
+    private Button backupCancelButton;
+    private Button backupRetryButton;
+    private Button backupDeleteButton;
+    private Button backupClearButton;
+    private final List<BackupItem> backupItems = new ArrayList<>();
+    private final AtomicBoolean backupCancelFlag = new AtomicBoolean(false);
+    private volatile boolean backupRunning;
+    private List<BackupItem> pendingDeleteItems;
+
+    private static final class BackupItem {
+        Uri uri;
+        String name;
+        long size = -1;
+        // aguardando, copiando, enviando, confirmado, falha, revisar,
+        // cancelado, apagado
+        String state = "aguardando";
+        String note = "";
+        int percent;
+        File tempCopy;
+        String mediaKey = "";
+    }
 
     private String sessionKey;
     private String pendingToken;
@@ -237,6 +284,7 @@ public class MainActivity extends Activity {
         column.addView(standaloneUploadButton);
 
         buildServerPanel(column);
+        buildBackupSection(column);
 
         statusView = text("", 15, false);
         column.addView(statusView);
@@ -324,6 +372,20 @@ public class MainActivity extends Activity {
         column.addView(accountView);
         serverStatusView = text("", 15, false);
         column.addView(serverStatusView);
+        warningView = text("", 15, true);
+        warningView.setTextColor(Color.rgb(176, 0, 32));
+        warningView.setBackgroundColor(Color.rgb(252, 232, 230));
+        warningView.setPadding(dp(12), dp(10), dp(12), dp(10));
+        warningView.setVisibility(View.GONE);
+        column.addView(warningView);
+        warningDismissButton = new Button(this);
+        warningDismissButton.setText("Entendi (esconder aviso do túnel)");
+        warningDismissButton.setVisibility(View.GONE);
+        warningDismissButton.setOnClickListener(v -> {
+            dismissedTunnelError = TunnelManager.lastError();
+            refreshPanel();
+        });
+        column.addView(warningDismissButton);
 
         serverToggleButton = new Button(this);
         serverToggleButton.setOnClickListener(v -> toggleServer());
@@ -336,6 +398,9 @@ public class MainActivity extends Activity {
         column.addView(text("Novo link de envio", 16, true));
         linkTitleField = field(column, "Nome do evento (ex.: Natal em família; vazio = Envio de fotos)", "", false);
         linkAlbumField = field(column, "Álbum (vazio = sem álbum; para usar o nome do evento, repita o nome)", "", false);
+        linkShareField = field(column, "Link do álbum compartilhado (opcional)", "", false);
+        linkShareField.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_URI);
         linkDaysField = field(column, "Validade em dias", "7", true);
         linkGbField = field(column, "Limite em GiB", "5", true);
         Button createButton = new Button(this);
@@ -455,6 +520,14 @@ public class MainActivity extends Activity {
         String title = linkTitleField.getText().toString().trim();
         if (title.isEmpty()) title = "Envio de fotos";
         String album = linkAlbumField.getText().toString().trim();
+        String shareUrl = HubDb.normalizeShareUrl(
+                linkShareField.getText().toString());
+        if (shareUrl == null) {
+            statusView.setText("Link do álbum compartilhado inválido: "
+                    + "precisa ser um endereço https válido, sem espaços "
+                    + "e com até 500 caracteres — ou deixe vazio.");
+            return;
+        }
         int days;
         int gb;
         try {
@@ -471,9 +544,11 @@ public class MainActivity extends Activity {
                     + "diferente de AUTO, 1–365 dias e 1–100 GiB.");
             return;
         }
-        HubDb.Link link = HubDb.get(this).createLink(title, album, days, gb);
+        HubDb.Link link = HubDb.get(this)
+                .createLink(title, album, days, gb, shareUrl);
         linkTitleField.setText("");
         linkAlbumField.setText("");
+        linkShareField.setText("");
         String url = linkUrl(link);
         copyText(url);
         statusView.setText("Link criado e copiado:\n" + url
@@ -538,10 +613,17 @@ public class MainActivity extends Activity {
     }
 
     private String formatBytes(long bytes) {
+        if (bytes < 0) return "tamanho desconhecido";
         if (bytes >= HubEngine.GIB) {
             return String.format(Locale.US, "%.2f GiB", bytes / (double) HubEngine.GIB);
         }
-        return String.format(Locale.US, "%.2f MiB", bytes / 1048576.0);
+        if (bytes >= 1048576) {
+            return String.format(Locale.US, "%.2f MiB", bytes / 1048576.0);
+        }
+        if (bytes >= 1024) {
+            return String.format(Locale.US, "%.1f KiB", bytes / 1024.0);
+        }
+        return bytes + " B";
     }
 
     private String baseUrl() {
@@ -617,17 +699,25 @@ public class MainActivity extends Activity {
             }
         } else if (!TunnelManager.publicUrl().isEmpty()) {
             status.append("\nTúnel público: ").append(TunnelManager.publicUrl());
-        } else if (!TunnelManager.lastError().isEmpty()) {
-            status.append("\n").append(TunnelManager.lastError());
         }
         serverStatusView.setText(status.toString());
+        refreshWarnings();
 
         new Thread(() -> {
             String account = HubEngine.get(this).activeAccount();
-            handler.post(() -> accountView.setText(account.isEmpty()
-                    ? "⚠️ Nenhuma conta Google conectada no standalone: toque em "
-                            + "\"Entrar com Google (standalone)\" antes de receber fotos."
-                    : "Conta conectada: " + account));
+            handler.post(() -> {
+                accountView.setText(account.isEmpty()
+                        ? "⚠️ Nenhuma conta Google conectada no standalone: toque em "
+                                + "\"Entrar com Google (standalone)\" antes de receber fotos."
+                        : "Conta conectada: " + account);
+                if (backupAccountView != null) {
+                    backupAccountView.setText(account.isEmpty()
+                            ? "⚠️ Sem conta conectada: entre primeiro em "
+                                    + "\"Entrar com Google (standalone)\" "
+                                    + "para usar o backup próprio."
+                            : "Conta do backup: " + account);
+                }
+            });
         }).start();
 
         HubDb db = HubDb.get(this);
@@ -638,7 +728,10 @@ public class MainActivity extends Activity {
         for (HubDb.Link link : db.listLinks()) {
             boolean active = link.active == 1 && link.expires > HubDb.now();
             long[] usage = db.linkUsage(link.id);
-            String detail = link.title + " · " + (link.album.isEmpty() ? "sem álbum (biblioteca)" : "álbum: " + link.album) + "\n"
+            String detail = link.title + " · " + (link.album.isEmpty() ? "sem álbum (biblioteca)" : "álbum: " + link.album)
+                    + (link.shareUrl != null && !link.shareUrl.isEmpty()
+                            ? "\nÁlbum compartilhado: " + link.shareUrl : "")
+                    + "\n"
                     + usage[0] + " arquivo(s) · " + formatBytes(usage[1])
                     + " de " + link.cap / HubEngine.GIB + " GiB · "
                     + (active ? "até " + format.format(new Date(link.expires * 1000))
@@ -860,6 +953,879 @@ public class MainActivity extends Activity {
     protected void onPause() {
         handler.removeCallbacks(panelRefresh);
         super.onPause();
+    }
+
+    // ---------- avisos destacados (túnel / espaço) ----------
+
+    /**
+     * Banner único (sem spam) atualizado no refresh do painel: túnel que
+     * caiu ou deu erro e espaço livre baixo (<2 GiB ou <10% do total).
+     * O aviso do túnel some ao religar, ao desligar de propósito ou no
+     * "Entendi"; se cair de novo, aparece outra vez.
+     */
+    private void refreshWarnings() {
+        if (warningView == null) return;
+        if (TunnelManager.isRunning() || TunnelManager.isStarting()) {
+            dismissedTunnelError = "";
+        }
+        StringBuilder warning = new StringBuilder();
+        boolean tunnelWarning = false;
+        String tunnelError = TunnelManager.lastError();
+        if (!TunnelManager.isRunning() && !TunnelManager.isStarting()
+                && !tunnelError.isEmpty()
+                && !tunnelError.equals(dismissedTunnelError)) {
+            tunnelWarning = true;
+            warning.append(TunnelManager.hasDropped()
+                    ? "⚠️ Túnel público caiu\n" : "⚠️ Túnel público com erro\n")
+                    .append(tunnelError);
+        }
+        try {
+            StatFs stat = new StatFs(
+                    HubEngine.rootDir(this).getAbsolutePath());
+            long free = stat.getAvailableBytes();
+            long total = stat.getTotalBytes();
+            if (total > 0 && (free < 2 * HubEngine.GIB || free * 10 < total)) {
+                if (warning.length() > 0) warning.append("\n\n");
+                warning.append("⚠️ Espaço livre baixo neste aparelho: restam ")
+                        .append(formatBytes(free)).append(" de ")
+                        .append(formatBytes(total)).append(" (")
+                        .append(String.format(Locale.US, "%.1f",
+                                free * 100.0 / total))
+                        .append("% livre). Recebimentos e backup podem "
+                                + "falhar; libere espaço.");
+            }
+        } catch (Exception ignored) {
+            // Sem leitura de espaço, sem aviso (não inventar número).
+        }
+        warningView.setText(warning.toString());
+        warningView.setVisibility(
+                warning.length() > 0 ? View.VISIBLE : View.GONE);
+        warningDismissButton.setVisibility(
+                tunnelWarning ? View.VISIBLE : View.GONE);
+    }
+
+    // ---------- backup próprio ----------
+
+    private void buildBackupSection(LinearLayout column) {
+        column.addView(text("Backup próprio (deste aparelho)", 18, true));
+        column.addView(text(
+                "Envia fotos e vídeos deste aparelho para a sua própria "
+                        + "conta Google Fotos, pelo gotohp embutido e sem "
+                        + "servidor. Nada é apagado do aparelho sem "
+                        + "confirmação do Google Fotos e sem você confirmar "
+                        + "a exclusão no diálogo do sistema.",
+                15, false));
+        backupAccountView = text("", 15, false);
+        column.addView(backupAccountView);
+        backupAlbumField = field(column,
+                "Álbum do backup (vazio = biblioteca)", "", false);
+        backupPickGalleryButton = new Button(this);
+        backupPickGalleryButton.setText("Selecionar da galeria");
+        backupPickGalleryButton.setOnClickListener(v -> pickBackup(true));
+        column.addView(backupPickGalleryButton);
+        backupPickFilesButton = new Button(this);
+        backupPickFilesButton.setText("Selecionar arquivos");
+        backupPickFilesButton.setOnClickListener(v -> pickBackup(false));
+        column.addView(backupPickFilesButton);
+
+        backupSummaryView = text("Nenhum arquivo selecionado.", 15, false);
+        column.addView(backupSummaryView);
+        backupTotalBar = new ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        backupTotalBar.setMax(100);
+        backupTotalBar.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(10)));
+        column.addView(backupTotalBar);
+        backupListLayout = new LinearLayout(this);
+        backupListLayout.setOrientation(LinearLayout.VERTICAL);
+        column.addView(backupListLayout);
+
+        backupStartButton = new Button(this);
+        backupStartButton.setText("Iniciar backup");
+        backupStartButton.setOnClickListener(v -> startBackup());
+        column.addView(backupStartButton);
+        backupCancelButton = new Button(this);
+        backupCancelButton.setText("Cancelar fila");
+        backupCancelButton.setOnClickListener(v -> {
+            backupCancelFlag.set(true);
+            backupStatusView.setText("Cancelando… o envio atual é "
+                    + "interrompido sem confirmação; nada será marcado "
+                    + "como salvo.");
+            renderBackup();
+        });
+        column.addView(backupCancelButton);
+        backupRetryButton = new Button(this);
+        backupRetryButton.setText("Tentar de novo os que falharam");
+        backupRetryButton.setOnClickListener(v -> retryBackup());
+        column.addView(backupRetryButton);
+        backupDeleteButton = new Button(this);
+        backupDeleteButton.setText("Apagar do aparelho (só confirmados)");
+        backupDeleteButton.setOnClickListener(v -> confirmDeleteBackup());
+        column.addView(backupDeleteButton);
+        backupClearButton = new Button(this);
+        backupClearButton.setText("Limpar seleção");
+        backupClearButton.setOnClickListener(v -> confirmClearBackup());
+        column.addView(backupClearButton);
+        backupStatusView = text("", 15, false);
+        column.addView(backupStatusView);
+        renderBackup();
+    }
+
+    private void pickBackup(boolean gallery) {
+        if (backupRunning) return;
+        if (!requireEmbedded()) return;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        if (gallery) {
+            intent.putExtra(Intent.EXTRA_MIME_TYPES,
+                    new String[]{"image/*", "video/*"});
+        }
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(intent,
+                gallery ? PICK_BACKUP_GALLERY : PICK_BACKUP_FILES);
+    }
+
+    private void handleBackupPick(Intent data) {
+        List<Uri> uris = new ArrayList<>();
+        if (data.getClipData() != null) {
+            for (int i = 0; i < data.getClipData().getItemCount(); i++) {
+                Uri uri = data.getClipData().getItemAt(i).getUri();
+                if (uri != null) uris.add(uri);
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        Set<String> known = new HashSet<>();
+        for (BackupItem item : backupItems) known.add(item.uri.toString());
+        int added = 0;
+        int duplicates = 0;
+        List<String> rejected = new ArrayList<>();
+        for (Uri uri : uris) {
+            if (!known.add(uri.toString())) {
+                duplicates++;
+                continue;
+            }
+            // Permissão persistente quando o seletor concede: a fila e o
+            // "tentar de novo" continuam valendo com a tela aberta.
+            if ((data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    != 0) {
+                try {
+                    getContentResolver().takePersistableUriPermission(uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (SecurityException ignored) {
+                }
+            }
+            BackupItem item = new BackupItem();
+            item.uri = uri;
+            item.name = "arquivo";
+            try (Cursor cursor = getContentResolver().query(uri,
+                    new String[]{OpenableColumns.DISPLAY_NAME,
+                            OpenableColumns.SIZE},
+                    null, null, null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    int nameCol = cursor.getColumnIndex(
+                            OpenableColumns.DISPLAY_NAME);
+                    int sizeCol = cursor.getColumnIndex(OpenableColumns.SIZE);
+                    if (nameCol >= 0 && cursor.getString(nameCol) != null
+                            && !cursor.getString(nameCol).isEmpty()) {
+                        item.name = cursor.getString(nameCol);
+                    }
+                    if (sizeCol >= 0 && !cursor.isNull(sizeCol)) {
+                        item.size = cursor.getLong(sizeCol);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            if (!PortalServer.isSupportedMedia(item.name)) {
+                rejected.add(item.name);
+                continue;
+            }
+            if (item.size == 0) {
+                rejected.add(item.name + " (vazio)");
+                continue;
+            }
+            backupItems.add(item);
+            added++;
+        }
+        StringBuilder message = new StringBuilder();
+        message.append(added).append(added == 1
+                ? " arquivo adicionado à fila de backup."
+                : " arquivos adicionados à fila de backup.");
+        if (duplicates > 0) {
+            message.append(" ").append(duplicates)
+                    .append(" já estava(m) na seleção.");
+        }
+        if (!rejected.isEmpty()) {
+            message.append(" Formato não aceito (mesmas extensões do "
+                    + "portal): ");
+            for (int i = 0; i < Math.min(rejected.size(), 5); i++) {
+                if (i > 0) message.append(", ");
+                message.append(rejected.get(i));
+            }
+            if (rejected.size() > 5) {
+                message.append(" e mais ").append(rejected.size() - 5);
+            }
+            message.append(".");
+        }
+        backupStatusView.setText(message.toString());
+        renderBackup();
+    }
+
+    private String backupStateLabel(BackupItem item) {
+        switch (item.state) {
+            case "aguardando":
+                return "aguardando";
+            case "copiando":
+                return "copiando " + (item.percent * 2) + "%";
+            case "enviando":
+                return "enviando ao Google Fotos…";
+            case "confirmado":
+                return "✅ confirmado no Google Fotos";
+            case "falha":
+                return "❌ falha";
+            case "revisar":
+                return "⚠️ revisar (sem confirmação segura)";
+            case "cancelado":
+                return "cancelado";
+            case "apagado":
+                return "apagado do aparelho";
+            default:
+                return item.state;
+        }
+    }
+
+    private final Runnable renderBackupRunnable = this::renderBackup;
+
+    /** Re-render com freio, para o progresso de cópia não travar a tela. */
+    private void postRenderBackup() {
+        handler.removeCallbacks(renderBackupRunnable);
+        handler.postDelayed(renderBackupRunnable, 250);
+    }
+
+    private void renderBackup() {
+        if (backupListLayout == null) return;
+        int confirmed = 0, failed = 0, review = 0, cancelled = 0;
+        int waiting = 0, deleted = 0, done = 0, percentSum = 0;
+        long confirmedBytes = 0;
+        for (BackupItem item : backupItems) {
+            percentSum += item.percent;
+            switch (item.state) {
+                case "confirmado":
+                    confirmed++;
+                    done++;
+                    if (item.size > 0) confirmedBytes += item.size;
+                    break;
+                case "falha":
+                    failed++;
+                    done++;
+                    break;
+                case "revisar":
+                    review++;
+                    done++;
+                    break;
+                case "cancelado":
+                    cancelled++;
+                    done++;
+                    break;
+                case "apagado":
+                    deleted++;
+                    done++;
+                    break;
+                case "aguardando":
+                    waiting++;
+                    break;
+                default:
+                    break;
+            }
+        }
+        int total = backupItems.size();
+        backupSummaryView.setText(total == 0
+                ? "Nenhum arquivo selecionado."
+                : "Confirmados: " + confirmed
+                        + " · Falhas: " + failed
+                        + " · Revisar: " + review
+                        + " · Cancelados: " + cancelled
+                        + (deleted > 0 ? " · Apagados do aparelho: " + deleted : "")
+                        + " · Total: " + total
+                        + "\n" + done + " de " + total + " concluídos"
+                        + (confirmed > 0
+                                ? " · " + formatBytes(confirmedBytes)
+                                        + " confirmados" : ""));
+        backupTotalBar.setProgress(total == 0 ? 0 : percentSum / total);
+        backupListLayout.removeAllViews();
+        for (BackupItem item : backupItems) {
+            backupListLayout.addView(text(item.name + "\n"
+                    + formatBytes(item.size) + " · "
+                    + backupStateLabel(item)
+                    + (item.note.isEmpty() ? "" : " · " + item.note),
+                    15, false));
+            ProgressBar bar = new ProgressBar(this, null,
+                    android.R.attr.progressBarStyleHorizontal);
+            bar.setMax(100);
+            if ("enviando".equals(item.state)) bar.setIndeterminate(true);
+            else bar.setProgress(item.percent);
+            bar.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(10)));
+            backupListLayout.addView(bar);
+        }
+        backupPickGalleryButton.setEnabled(!backupRunning);
+        backupPickFilesButton.setEnabled(!backupRunning);
+        backupStartButton.setEnabled(!backupRunning && waiting > 0);
+        backupCancelButton.setEnabled(
+                backupRunning && !backupCancelFlag.get());
+        backupRetryButton.setEnabled(
+                !backupRunning && (failed > 0 || cancelled > 0));
+        backupDeleteButton.setEnabled(!backupRunning && confirmed > 0);
+        backupClearButton.setEnabled(!backupRunning && total > 0);
+    }
+
+    private void startBackup() {
+        if (backupRunning) return;
+        if (!requireEmbedded()) return;
+        final String album = backupAlbumField.getText().toString().trim();
+        if (album.length() > 80 || album.equalsIgnoreCase("AUTO")) {
+            backupStatusView.setText("Álbum inválido: até 80 caracteres e "
+                    + "diferente de AUTO — ou deixe vazio para a biblioteca.");
+            return;
+        }
+        boolean anyWaiting = false;
+        for (BackupItem item : backupItems) {
+            if ("aguardando".equals(item.state)) anyWaiting = true;
+        }
+        if (!anyWaiting) {
+            backupStatusView.setText("Nada aguardando: selecione fotos ou "
+                    + "vídeos, ou use \"Tentar de novo os que falharam\".");
+            return;
+        }
+        backupRunning = true;
+        backupCancelFlag.set(false);
+        backupStatusView.setText("Conferindo a conta standalone…");
+        renderBackup();
+        new Thread(() -> {
+            String account = HubEngine.get(this).activeAccount();
+            if (account.isEmpty()) {
+                backupRunning = false;
+                handler.post(() -> {
+                    backupStatusView.setText("⚠️ Nenhuma conta Google "
+                            + "conectada no standalone. Toque em \"Entrar "
+                            + "com Google (standalone)\" primeiro e depois "
+                            + "inicie o backup.");
+                    renderBackup();
+                });
+                return;
+            }
+            handler.post(() -> backupStatusView.setText("Conta: " + account
+                    + ". Backup em andamento — mantenha o app aberto."));
+            String finalMessage = runBackupQueue(album);
+            backupRunning = false;
+            handler.post(() -> {
+                backupStatusView.setText(finalMessage);
+                renderBackup();
+            });
+        }, "photohub-backup").start();
+    }
+
+    private void retryBackup() {
+        if (backupRunning) return;
+        int reset = 0;
+        for (BackupItem item : backupItems) {
+            if ("falha".equals(item.state) || "cancelado".equals(item.state)) {
+                item.state = "aguardando";
+                item.note = "";
+                item.percent = 0;
+                reset++;
+            }
+        }
+        if (reset == 0) {
+            backupStatusView.setText("Nada para tentar de novo.");
+            renderBackup();
+            return;
+        }
+        backupStatusView.setText(reset
+                + " item(ns) de volta à fila, sem precisar selecionar "
+                + "de novo.");
+        renderBackup();
+        startBackup();
+    }
+
+    private void confirmClearBackup() {
+        if (backupRunning || backupItems.isEmpty()) return;
+        int confirmed = 0;
+        for (BackupItem item : backupItems) {
+            if ("confirmado".equals(item.state)) confirmed++;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Limpar seleção?")
+                .setMessage("Remove a lista de backup e as cópias "
+                        + "temporárias locais. Os arquivos originais não "
+                        + "são apagados do aparelho."
+                        + (confirmed > 0
+                                ? "\n\n⚠️ Há " + confirmed + " confirmado(s) "
+                                        + "que ainda não foram apagados do "
+                                        + "aparelho; limpar perde o botão "
+                                        + "de apagar só esses."
+                                : ""))
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Limpar", (dialog, which) -> {
+                    for (BackupItem item : backupItems) {
+                        if (item.tempCopy != null) item.tempCopy.delete();
+                    }
+                    backupItems.clear();
+                    backupStatusView.setText("Seleção de backup limpa.");
+                    renderBackup();
+                })
+                .show();
+    }
+
+    /** Lotes de até 20, mantendo par Live Photo no mesmo lote. */
+    private List<List<BackupItem>> backupBatches(List<BackupItem> pending) {
+        List<List<BackupItem>> batches = new ArrayList<>();
+        Set<BackupItem> used = new HashSet<>();
+        List<BackupItem> batch = new ArrayList<>();
+        for (BackupItem item : pending) {
+            if (used.contains(item)) continue;
+            List<BackupItem> partners = new ArrayList<>();
+            if (HubEngine.pairable(item.name)) {
+                for (BackupItem other : pending) {
+                    if (other == item || used.contains(other)) continue;
+                    if (HubEngine.pairable(other.name)
+                            && HubEngine.stemOf(other.name)
+                                    .equals(HubEngine.stemOf(item.name))) {
+                        partners.add(other);
+                    }
+                }
+                // Só puxa o grupo se houver par foto+vídeo de verdade.
+                List<String> groupNames = new ArrayList<>();
+                groupNames.add(item.name);
+                for (BackupItem partner : partners) {
+                    groupNames.add(partner.name);
+                }
+                if (!HubEngine.hasLivePhotoPair(groupNames)) {
+                    partners.clear();
+                }
+            }
+            if (batch.size() + 1 + partners.size() > 20
+                    && !batch.isEmpty()) {
+                batches.add(batch);
+                batch = new ArrayList<>();
+            }
+            batch.add(item);
+            used.add(item);
+            for (BackupItem partner : partners) {
+                if (batch.size() >= 20) break;
+                batch.add(partner);
+                used.add(partner);
+            }
+            if (batch.size() >= 20) {
+                batches.add(batch);
+                batch = new ArrayList<>();
+            }
+        }
+        if (!batch.isEmpty()) batches.add(batch);
+        return batches;
+    }
+
+    private String runBackupQueue(String album) {
+        HubEngine engine = HubEngine.get(this);
+        HubDb db = HubDb.get(this);
+        List<BackupItem> pending = new ArrayList<>();
+        for (BackupItem item : backupItems) {
+            if ("aguardando".equals(item.state)) pending.add(item);
+        }
+        File dir = new File(getFilesDir(), "backup-proprio");
+        if (!dir.exists() && !dir.mkdirs()) {
+            return "❌ Não consegui criar a pasta privada do backup.";
+        }
+        for (List<BackupItem> batch : backupBatches(pending)) {
+            if (backupCancelFlag.get()) break;
+            // Espaço para as cópias temporárias do lote + margem.
+            long needed = 0;
+            for (BackupItem item : batch) {
+                boolean reuse = item.tempCopy != null
+                        && item.tempCopy.exists()
+                        && (item.size <= 0
+                                || item.tempCopy.length() == item.size);
+                if (!reuse && item.size > 0) needed += item.size;
+            }
+            try {
+                long free = new StatFs(dir.getAbsolutePath())
+                        .getAvailableBytes();
+                if (free < needed + 256L * 1024 * 1024) {
+                    return "❌ Espaço insuficiente para a cópia temporária "
+                            + "do próximo lote: restam " + formatBytes(free)
+                            + " e o lote precisa de "
+                            + formatBytes(needed) + " + margem. Libere "
+                            + "espaço e inicie de novo; nada foi apagado.";
+                }
+            } catch (Exception ignored) {
+            }
+            boolean batchCancelled = false;
+            for (BackupItem item : batch) {
+                if (backupCancelFlag.get()) {
+                    batchCancelled = true;
+                    break;
+                }
+                if (!copyBackupItem(item, dir)) {
+                    if ("cancelado".equals(item.state)) {
+                        batchCancelled = true;
+                        break;
+                    }
+                }
+            }
+            if (batchCancelled) break;
+            List<BackupItem> ready = new ArrayList<>();
+            for (BackupItem item : batch) {
+                if (item.tempCopy != null && item.tempCopy.exists()) {
+                    ready.add(item);
+                }
+            }
+            if (ready.isEmpty()) continue;
+            for (BackupItem item : ready) {
+                item.state = "enviando";
+                item.percent = 50;
+                item.note = "";
+            }
+            handler.post(this::renderBackup);
+            List<File> paths = new ArrayList<>();
+            List<String> names = new ArrayList<>();
+            for (BackupItem item : ready) {
+                paths.add(item.tempCopy);
+                names.add(item.tempCopy.getName());
+            }
+            boolean hasPair = HubEngine.hasLivePhotoPair(names);
+            String storedKey = album.isEmpty() ? null : db.albumKeyFor(album);
+            HubEngine.UploadOutcome outcome = engine.runUploadCancellable(
+                    paths,
+                    album.isEmpty() ? null
+                            : storedKey != null ? storedKey : album,
+                    hasPair, backupCancelFlag);
+            if (!outcome.cancelled && !album.isEmpty()
+                    && storedKey != null
+                    && (outcome.cliError || !outcome.albumError.isEmpty())) {
+                // Key pode apontar para álbum apagado: limpa e tenta 1x
+                // pelo nome, igual à fila do servidor.
+                db.deleteAlbumKey(album);
+                outcome = engine.runUploadCancellable(
+                        paths, album, hasPair, backupCancelFlag);
+            }
+            applyBackupOutcome(engine, db, album, ready, outcome);
+            handler.post(this::renderBackup);
+            if (outcome.cancelled) break;
+        }
+        if (backupCancelFlag.get()) {
+            for (BackupItem item : pending) {
+                if ("aguardando".equals(item.state)
+                        || "copiando".equals(item.state)) {
+                    item.state = "cancelado";
+                    item.note = "cancelado antes de enviar";
+                }
+            }
+        }
+        int confirmed = 0, failed = 0, review = 0, cancelled = 0;
+        for (BackupItem item : backupItems) {
+            switch (item.state) {
+                case "confirmado": confirmed++; break;
+                case "falha": failed++; break;
+                case "revisar": review++; break;
+                case "cancelado": cancelled++; break;
+                default: break;
+            }
+        }
+        return (backupCancelFlag.get()
+                ? "Fila cancelada. " : "Backup concluído. ")
+                + "Confirmados: " + confirmed
+                + " · Falhas: " + failed
+                + " · Revisar: " + review
+                + " · Cancelados: " + cancelled
+                + " · Total na seleção: " + backupItems.size() + "."
+                + (confirmed > 0
+                        ? "\nUse \"Apagar do aparelho\" para remover só os "
+                                + "confirmados, com o diálogo do sistema."
+                        : "")
+                + (review > 0
+                        ? "\n⚠️ Itens em \"revisar\" não têm confirmação "
+                                + "segura: confira no Google Fotos antes "
+                                + "de apagar qualquer coisa."
+                        : "");
+    }
+
+    /** Copia para a pasta privada preservando o nome original. */
+    private boolean copyBackupItem(BackupItem item, File dir) {
+        if (item.tempCopy != null && item.tempCopy.exists()
+                && (item.size <= 0 || item.tempCopy.length() == item.size)) {
+            item.percent = 50;
+            return true;
+        }
+        if (item.tempCopy != null) {
+            item.tempCopy.delete();
+            item.tempCopy = null;
+        }
+        String name = HubEngine.safeName(item.name);
+        File dest = new File(dir, name);
+        int n = 1;
+        while (dest.exists()) {
+            n++;
+            int dot = name.lastIndexOf('.');
+            dest = new File(dir, dot > 0
+                    ? name.substring(0, dot) + "-" + n + name.substring(dot)
+                    : name + "-" + n);
+        }
+        item.state = "copiando";
+        item.percent = 0;
+        item.note = "";
+        handler.post(this::renderBackup);
+        long copied = 0;
+        try (InputStream in = getContentResolver().openInputStream(item.uri);
+             FileOutputStream out = new FileOutputStream(dest)) {
+            if (in == null) throw new Exception("sem acesso ao arquivo");
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                if (backupCancelFlag.get()) {
+                    out.close();
+                    dest.delete();
+                    item.state = "cancelado";
+                    item.note = "cancelado durante a cópia";
+                    handler.post(this::renderBackup);
+                    return false;
+                }
+                out.write(buffer, 0, read);
+                copied += read;
+                item.percent = item.size > 0
+                        ? (int) Math.min(50, copied * 50 / item.size) : 25;
+                postRenderBackup();
+            }
+        } catch (Exception e) {
+            dest.delete();
+            item.state = "falha";
+            item.note = "não consegui ler o arquivo do aparelho ("
+                    + e.getClass().getSimpleName() + "); tente de novo";
+            handler.post(this::renderBackup);
+            return false;
+        }
+        if (item.size > 0 && copied != item.size) {
+            dest.delete();
+            item.state = "falha";
+            item.note = "cópia incompleta (" + formatBytes(copied) + " de "
+                    + formatBytes(item.size) + "); tente de novo";
+            handler.post(this::renderBackup);
+            return false;
+        }
+        if (item.size <= 0) item.size = copied;
+        item.tempCopy = dest;
+        item.percent = 50;
+        return true;
+    }
+
+    private void applyBackupOutcome(HubEngine engine, HubDb db, String album,
+                                    List<BackupItem> ready,
+                                    HubEngine.UploadOutcome outcome) {
+        if (outcome.cancelled) {
+            for (BackupItem item : ready) {
+                item.state = "cancelado";
+                item.note = "cancelado durante o envio, sem confirmação — "
+                        + "confira no Google Fotos antes de apagar";
+            }
+            return;
+        }
+        if (outcome.summary == null) {
+            for (BackupItem item : ready) {
+                if (outcome.cliError) {
+                    item.state = "falha";
+                    item.note = outcome.exitCode == -1
+                            ? "tempo esgotado no envio; tente de novo"
+                            : "o gotohp falhou (exit " + outcome.exitCode
+                                    + "); confira a conexão e tente de novo";
+                } else {
+                    item.state = "revisar";
+                    item.note = "envio sem confirmação no retorno; confira "
+                            + "no Google Fotos antes de apagar";
+                }
+            }
+            return;
+        }
+        if (!album.isEmpty() && outcome.albumError.isEmpty()
+                && outcome.albumKey != null) {
+            db.saveAlbumKey(album, outcome.albumKey);
+        }
+        JSONArray results = outcome.summary.optJSONArray("results");
+        for (BackupItem item : ready) {
+            JSONObject r = engine.resultFor(results,
+                    item.tempCopy.getName());
+            if (!outcome.albumError.isEmpty()) {
+                item.state = "revisar";
+                item.percent = 100;
+                item.note = "enviado, mas o álbum falhou; confira no "
+                        + "Google Fotos antes de apagar";
+                if (r != null) {
+                    item.mediaKey = r.optString("mediaKey", "");
+                }
+            } else if (r != null && r.optBoolean("success", false)
+                    && !r.optString("mediaKey", "").isEmpty()) {
+                item.state = "confirmado";
+                item.percent = 100;
+                item.mediaKey = r.optString("mediaKey");
+                item.note = album.isEmpty()
+                        ? "salvo no Google Fotos" : "salvo no álbum";
+                item.tempCopy.delete();
+                item.tempCopy = null;
+            } else if (r != null && r.optBoolean("skipped", false)
+                    && "remote-duplicate".equals(r.optString("skipCode", ""))) {
+                item.state = "confirmado";
+                item.percent = 100;
+                item.mediaKey = r.optString("mediaKey", "");
+                item.note = "já estava no Google Fotos";
+                item.tempCopy.delete();
+                item.tempCopy = null;
+            } else {
+                item.state = "falha";
+                String error = r != null ? r.optString("error", "") : "";
+                error = error.replaceAll("[\\u0000-\\u001f]", " ").trim();
+                if (error.length() > 160) {
+                    error = error.substring(0, 160) + "…";
+                }
+                item.note = "falha no envio"
+                        + (error.isEmpty() ? "; tente de novo"
+                                : ": " + error);
+            }
+        }
+    }
+
+    private void confirmDeleteBackup() {
+        if (backupRunning) return;
+        List<BackupItem> confirmed = new ArrayList<>();
+        long bytes = 0;
+        for (BackupItem item : backupItems) {
+            if ("confirmado".equals(item.state)) {
+                confirmed.add(item);
+                if (item.size > 0) bytes += item.size;
+            }
+        }
+        if (confirmed.isEmpty()) {
+            backupStatusView.setText("Nenhum item confirmado para apagar. "
+                    + "Só apago do aparelho o que o Google Fotos "
+                    + "confirmou.");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Apagar do aparelho?")
+                .setMessage(confirmed.size()
+                        + " arquivo(s) confirmado(s) no Google Fotos ("
+                        + formatBytes(bytes) + ") serão apagados deste "
+                        + "aparelho. Itens com falha, em revisão ou "
+                        + "cancelados NÃO são apagados.\n\n"
+                        + (Build.VERSION.SDK_INT >= 30
+                                ? "O Android vai mostrar o diálogo oficial "
+                                        + "de exclusão para você confirmar."
+                                : "Neste Android a exclusão é manual; vou "
+                                        + "mostrar a lista dos confirmados."))
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Continuar",
+                        (dialog, which) -> deleteConfirmedBackup(confirmed))
+                .show();
+    }
+
+    /**
+     * URI do seletor de documentos do provedor de mídia vira URI do
+     * MediaStore (image:123 / video:123), que é o que o
+     * createDeleteRequest aceita. Outros provedores passam como estão e,
+     * se o sistema recusar, cai para a instrução manual.
+     */
+    private Uri mediaStoreUri(Uri uri) {
+        try {
+            if ("com.android.providers.media.documents"
+                    .equals(uri.getAuthority())) {
+                String docId = DocumentsContract.getDocumentId(uri);
+                String[] parts = docId.split(":");
+                if (parts.length == 2) {
+                    long id = Long.parseLong(parts[1]);
+                    if ("image".equals(parts[0])) {
+                        return ContentUris.withAppendedId(
+                                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                                id);
+                    }
+                    if ("video".equals(parts[0])) {
+                        return ContentUris.withAppendedId(
+                                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                                id);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return uri;
+    }
+
+    private void deleteConfirmedBackup(List<BackupItem> confirmed) {
+        if (Build.VERSION.SDK_INT < 30) {
+            manualDeleteInstructions(confirmed,
+                    "Este Android (antes do 11) não tem o diálogo oficial "
+                            + "de exclusão em lote.");
+            return;
+        }
+        List<Uri> uris = new ArrayList<>();
+        for (BackupItem item : confirmed) uris.add(mediaStoreUri(item.uri));
+        try {
+            PendingIntent request = MediaStore.createDeleteRequest(
+                    getContentResolver(), uris);
+            pendingDeleteItems = confirmed;
+            startIntentSenderForResult(request.getIntentSender(),
+                    DELETE_BACKUP, null, 0, 0, 0);
+        } catch (Exception e) {
+            pendingDeleteItems = null;
+            manualDeleteInstructions(confirmed,
+                    "O sistema não aceitou excluir estes arquivos pelo "
+                            + "diálogo oficial (" + e.getClass()
+                                    .getSimpleName() + ").");
+        }
+    }
+
+    private void manualDeleteInstructions(List<BackupItem> confirmed,
+                                          String reason) {
+        StringBuilder message = new StringBuilder(reason);
+        message.append("\n\nEstes ").append(confirmed.size())
+                .append(" arquivo(s) estão confirmados no Google Fotos; "
+                        + "apague-os manualmente na galeria ou no "
+                        + "gerenciador de arquivos:\n");
+        for (int i = 0; i < Math.min(confirmed.size(), 15); i++) {
+            message.append("\n• ").append(confirmed.get(i).name);
+        }
+        if (confirmed.size() > 15) {
+            message.append("\n• … e mais ").append(confirmed.size() - 15);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Apagar manualmente")
+                .setMessage(message.toString())
+                .setPositiveButton("Entendi", null)
+                .show();
+        backupStatusView.setText("Exclusão manual: " + confirmed.size()
+                + " confirmado(s) aguardando você apagar na galeria. "
+                + "Nada foi apagado pelo app.");
+    }
+
+    private void handleDeleteResult(int resultCode) {
+        List<BackupItem> items = pendingDeleteItems;
+        pendingDeleteItems = null;
+        if (items == null) return;
+        if (resultCode == RESULT_OK) {
+            for (BackupItem item : items) {
+                if ("confirmado".equals(item.state)) {
+                    item.state = "apagado";
+                    item.note = "confirmado no Google Fotos e apagado "
+                            + "do aparelho";
+                }
+            }
+            backupStatusView.setText("✅ " + items.size()
+                    + " arquivo(s) confirmado(s) apagado(s) do aparelho "
+                    + "pelo diálogo do sistema.");
+        } else {
+            backupStatusView.setText("Exclusão cancelada no diálogo do "
+                    + "sistema; nada foi apagado do aparelho.");
+        }
+        renderBackup();
     }
 
     // ---------- fluxo ----------
@@ -1132,6 +2098,19 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == PICK_BACKUP_GALLERY
+                || requestCode == PICK_BACKUP_FILES) {
+            if (resultCode != RESULT_OK || data == null) {
+                backupStatusView.setText("Seleção de backup cancelada.");
+                return;
+            }
+            handleBackupPick(data);
+            return;
+        }
+        if (requestCode == DELETE_BACKUP) {
+            handleDeleteResult(resultCode);
+            return;
+        }
         if (requestCode != PICK_TEST_FILE) return;
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             statusView.setText("Envio de teste cancelado.");

@@ -32,12 +32,23 @@ CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,name TEXT,nickname TEXT D
 CREATE TABLE IF NOT EXISTS albums(name TEXT PRIMARY KEY,album_key TEXT,created INTEGER);`)
 const run=(q,...a)=>db.prepare(q).run(...a),one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a)
 let albumColumnNew=false
-for(const [table,col] of [['links','album'],['jobs','mediakey'],['jobs','device_id'],['jobs','device_name']])
- if(!all(`PRAGMA table_info(${table})`).some(c=>c.name===col)){db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} TEXT`);if(table==='links')albumColumnNew=true}
+for(const [table,col] of [['links','album'],['links','share_url'],['jobs','mediakey'],['jobs','device_id'],['jobs','device_name']])
+ if(!all(`PRAGMA table_info(${table})`).some(c=>c.name===col)){db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} TEXT`);if(col==='album')albumColumnNew=true}
 // Só na migração antiga (coluna recém-criada) o álbum herdava o título.
 // Hoje álbum vazio significa "sem álbum" (biblioteca), então não preencher.
 if(albumColumnNew)run("UPDATE links SET album=title WHERE album IS NULL")
 run("UPDATE links SET album='' WHERE album IS NULL")
+run("UPDATE links SET share_url='' WHERE share_url IS NULL")
+function validShareUrl(value){
+ if(value===undefined||value===null)return ''
+ check(typeof value==='string',400,'Link do álbum compartilhado inválido')
+ const url=value.trim()
+ if(!url)return ''
+ let parsed
+ try{parsed=new URL(url)}catch{check(false,400,'Link do álbum compartilhado inválido: use uma URL https válida')}
+ check(url.length<=500&&!/\s/.test(url)&&parsed.protocol==='https:'&&!!parsed.hostname,400,'Link do álbum compartilhado inválido: use uma URL https válida, sem espaços, até 500 caracteres')
+ return url
+}
 const albumNorm=name=>String(name||'').trim().replace(/\s+/g,' ').toLowerCase()
 const albumKeyFor=name=>one('SELECT album_key FROM albums WHERE name=?',albumNorm(name))?.album_key||null
 function saveAlbumKey(name,key){
@@ -272,7 +283,7 @@ function serve(privatePort,port){
  res.setHeader('Cache-Control','no-store')
  res.setHeader('Referrer-Policy','no-referrer')
  res.setHeader('X-Content-Type-Options','nosniff')
- res.setHeader('Content-Security-Policy',"default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+ res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
  const send=(data,status=200,type='application/json')=>{
  res.writeHead(status,{'Content-Type':type+'; charset=utf-8'})
  res.end(type==='application/json'?JSON.stringify(data):data)}
@@ -313,8 +324,9 @@ function serve(privatePort,port){
  // Evento vazio ganha título padrão; álbum vazio = sem álbum (biblioteca).
  const title=typeof b.title==='string'&&b.title.trim()?b.title.trim():'Envio de fotos'
  const album=typeof b.album==='string'?b.album.trim():''
+ const shareUrl=validShareUrl(b.shareUrl)
  check(title.length<=80&&album.length<=80&&!/^auto$/i.test(album)&&Number.isInteger(b.days)&&b.days>0&&b.days<=365&&Number.isInteger(b.gb)&&b.gb>0&&b.gb<=100)
- run('INSERT INTO links(id,title,album,expires,cap) VALUES(?,?,?,?,?)',token(),title,album,now()+86400*b.days,b.gb*GiB)
+ run('INSERT INTO links(id,title,album,share_url,expires,cap) VALUES(?,?,?,?,?,?)',token(),title,album,shareUrl,now()+86400*b.days,b.gb*GiB)
  }else if(u==='/revoke')run('UPDATE links SET active=0 WHERE id=?',b.id)
  else if(u==='/reactivate'){
  const l=one('SELECT * FROM links WHERE id=?',b.id);check(l,404,'Link inexistente')
@@ -348,7 +360,7 @@ function serve(privatePort,port){
  }else check(u==='/dashboard',404)
  return send({enabled,base:env.PH_URL||'http://127.0.0.1:'+front,links:all(`SELECT links.*,(SELECT count(*) FROM jobs WHERE jobs.link=links.id AND jobs.state!='expirado') files,(SELECT coalesce(sum(size),0) FROM jobs WHERE jobs.link=links.id AND jobs.state!='expirado') used FROM links ORDER BY rowid DESC`),jobs:all('SELECT id,name,size,off,state,tries,note,link,mediakey,device_id,device_name FROM jobs ORDER BY rowid DESC LIMIT 200 OFFSET ?',Math.max(0,Number(b.page)||0)*200),devices:all('SELECT * FROM devices'),counts:all('SELECT state,count(*) n FROM jobs GROUP BY state')})
  }
- if(u==='/info')return send({title:link.title,album:link.album||'',chunk})
+ if(u==='/info')return send({title:link.title,album:link.album||'',shareUrl:link.share_url||'',chunk})
  if(u==='/start'){
  const ext=extOf(b.name)
  check(typeof b.name==='string'&&b.name.length<=240&&media.has(ext)&&Number.isSafeInteger(b.size)&&b.size>=12&&b.size<=4*GiB,400,'Formato ou tamanho inválido')

@@ -64,6 +64,11 @@ final class PortalServer {
                     + "orf raf rw2 pef sr2 3gp 3g2 asf avi divx m2t m2ts m4v mkv mmv mod "
                     + "mov mp4 mpg mpeg mts tod wmv ts webm").split(" ")));
 
+    /** Extensões aceitas no portal (mesma lista do server.mjs). */
+    static boolean isSupportedMedia(String name) {
+        return MEDIA.contains(HubEngine.extOf(name == null ? "" : name));
+    }
+
     private final Context context;
     private final HubEngine engine;
     private final HubDb db;
@@ -212,6 +217,8 @@ final class PortalServer {
                 JSONObject response = new JSONObject();
                 response.put("title", link.title);
                 response.put("album", link.album);
+                response.put("shareUrl",
+                        link.shareUrl == null ? "" : link.shareUrl);
                 response.put("chunk", HubEngine.CHUNK);
                 sendJson(out, 200, response);
                 return;
@@ -389,7 +396,7 @@ final class PortalServer {
                 + "Cache-Control: no-store\r\n"
                 + "Referrer-Policy: no-referrer\r\n"
                 + "X-Content-Type-Options: nosniff\r\n"
-                + "Content-Security-Policy: default-src 'self'; object-src 'none'; "
+                + "Content-Security-Policy: default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; "
                 + "frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n"
                 + "Connection: close\r\n\r\n";
         out.write(headers.getBytes(StandardCharsets.UTF_8));

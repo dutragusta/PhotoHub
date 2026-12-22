@@ -20,6 +20,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Motor do PhotoHub standalone: fila, dedup, pareamento Live Photo e upload
@@ -298,16 +299,32 @@ final class HubEngine {
     static final class ExecResult {
         final int exitCode;
         final boolean timedOut;
+        final boolean cancelled;
         final String output;
 
         ExecResult(int exitCode, boolean timedOut, String output) {
+            this(exitCode, timedOut, false, output);
+        }
+
+        ExecResult(int exitCode, boolean timedOut, boolean cancelled,
+                   String output) {
             this.exitCode = exitCode;
             this.timedOut = timedOut;
+            this.cancelled = cancelled;
             this.output = output;
         }
     }
 
     ExecResult execGotohp(List<String> args, long timeoutSeconds) {
+        return execGotohpCancellable(args, timeoutSeconds, null);
+    }
+
+    /**
+     * Igual a execGotohp, mas se cancelFlag virar true o processo é morto
+     * na hora e o resultado vem com cancelled=true (sem confirmação).
+     */
+    ExecResult execGotohpCancellable(List<String> args, long timeoutSeconds,
+                                     AtomicBoolean cancelFlag) {
         StringBuilder output = new StringBuilder();
         try {
             List<String> command = new ArrayList<>();
@@ -334,12 +351,29 @@ final class HubEngine {
                 }
             });
             reader.start();
-            boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            long deadline = System.currentTimeMillis()
+                    + timeoutSeconds * 1000;
+            boolean finished = false;
+            boolean cancelled = false;
+            while (true) {
+                if (cancelFlag != null && cancelFlag.get()) {
+                    cancelled = true;
+                    break;
+                }
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) break;
+                if (process.waitFor(Math.min(remaining, 200),
+                        TimeUnit.MILLISECONDS)) {
+                    finished = true;
+                    break;
+                }
+            }
             if (!finished) process.destroyForcibly();
             reader.join(2000);
             synchronized (output) {
                 return new ExecResult(finished ? process.exitValue() : -1,
-                        !finished, output.toString());
+                        !finished && !cancelled, cancelled,
+                        output.toString());
             }
         } catch (Exception e) {
             return new ExecResult(-1, false, "");
@@ -362,13 +396,13 @@ final class HubEngine {
 
     // ---------- worker de upload ----------
 
-    private static String safeName(String name) {
+    static String safeName(String name) {
         String base = new File(name == null ? "" : name).getName()
                 .replaceAll("[\\u0000-\\u001f/\\\\]", "_").trim();
         return base.isEmpty() || base.equals(".") || base.equals("..") ? "arquivo" : base;
     }
 
-    private JSONObject parseSummary(String out) {
+    JSONObject parseSummary(String out) {
         if (out == null) return null;
         for (int i = out.lastIndexOf('{'); i >= 0; i = out.lastIndexOf('{', i - 1)) {
             try {
@@ -575,15 +609,44 @@ final class HubEngine {
         }
     }
 
-    private static final class UploadOutcome {
+    static final class UploadOutcome {
         JSONObject summary;
         boolean cliError;
+        boolean cancelled;
         int exitCode;
         String albumError = "";
         String albumKey;
     }
 
-    private UploadOutcome runUpload(List<File> paths, String albumArg, boolean hasPair) {
+    /** Há par Live Photo (foto HEIC/JPG + vídeo MOV/MP4, mesmo nome)? */
+    static boolean hasLivePhotoPair(List<String> names) {
+        for (String name : names) {
+            if (!pairable(name)) continue;
+            for (String other : names) {
+                if (other == name) continue;
+                if (stemOf(other).equals(stemOf(name))
+                        && PAIR_VIDEO.contains(extOf(other))
+                                != PAIR_VIDEO.contains(extOf(name))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private UploadOutcome runUpload(List<File> paths, String albumArg,
+                                    boolean hasPair) {
+        return runUploadCancellable(paths, albumArg, hasPair, null);
+    }
+
+    /**
+     * Upload em lote pelo gotohp (threads 4, --no-tui, álbum por key ou
+     * nome, --pair-live-photos se hasPair). Compartilhado entre a fila do
+     * servidor e o backup próprio; cancelFlag mata o processo.
+     */
+    UploadOutcome runUploadCancellable(List<File> paths, String albumArg,
+                                       boolean hasPair,
+                                       AtomicBoolean cancelFlag) {
         List<String> args = new ArrayList<>();
         args.add("upload");
         for (File path : paths) args.add(path.getAbsolutePath());
@@ -594,11 +657,13 @@ final class HubEngine {
             args.add(albumArg);
         }
         if (hasPair) args.add("--pair-live-photos");
-        ExecResult result = execGotohp(args, 3600);
+        ExecResult result = execGotohpCancellable(args, 3600, cancelFlag);
         UploadOutcome outcome = new UploadOutcome();
         outcome.summary = parseSummary(result.output);
         outcome.exitCode = result.exitCode;
-        outcome.cliError = result.exitCode != 0 || result.timedOut;
+        outcome.cancelled = result.cancelled;
+        outcome.cliError = !result.cancelled
+                && (result.exitCode != 0 || result.timedOut);
         if (outcome.summary != null) {
             JSONObject albumJson = outcome.summary.optJSONObject("album");
             if (albumJson != null) {
@@ -612,7 +677,7 @@ final class HubEngine {
         return outcome;
     }
 
-    private JSONObject resultFor(JSONArray results, String fileName) {
+    JSONObject resultFor(JSONArray results, String fileName) {
         if (results == null) return null;
         for (int i = 0; i < results.length(); i++) {
             JSONObject r = results.optJSONObject(i);

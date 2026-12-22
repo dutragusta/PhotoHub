@@ -58,6 +58,32 @@ test('PhotoHub HTTP + SQLite',async t=>{
  await call('dashboard',{},404)
  const info=await call('info');assert.equal(info.title,'Viagem');assert.equal(info.album,'Viagem')
  })
+ await t.test('link do álbum compartilhado: validação, /info e migração',async()=>{
+ const savedLink=link
+ await call('@create',{title:'Share',album:'Share',shareUrl:'http://photos.app.goo.gl/abc',days:2,gb:1},400)
+ await call('@create',{title:'Share',album:'Share',shareUrl:'https://photos.app.goo.gl/a b',days:2,gb:1},400)
+ await call('@create',{title:'Share',album:'Share',shareUrl:'não é url',days:2,gb:1},400)
+ await call('@create',{title:'Share',album:'Share',shareUrl:'https://photos.app.goo.gl/'+'a'.repeat(500),days:2,gb:1},400)
+ await call('@create',{title:'Share',album:'Share',shareUrl:123,days:2,gb:1},400)
+ const created=await call('@create',{title:'Share',album:'Share',shareUrl:' https://photos.app.goo.gl/abc123 ',days:2,gb:1})
+ assert.equal(created.links[0].share_url,'https://photos.app.goo.gl/abc123','dashboard expõe share_url')
+ link=created.links[0].id
+ assert.equal((await call('info')).shareUrl,'https://photos.app.goo.gl/abc123','/info expõe shareUrl')
+ const empty=await call('@create',{title:'Sem share',album:'',shareUrl:'',days:2,gb:1})
+ assert.equal(empty.links[0].share_url,'','shareUrl vazio é aceito')
+ link=empty.links[0].id
+ assert.equal((await call('info')).shareUrl,'')
+ // Migração: banco antigo sem a coluna ganha share_url sem perder os links.
+ await stop()
+ const db=new DatabaseSync(root+'/hub.sqlite')
+ db.exec('ALTER TABLE links DROP COLUMN share_url');db.close()
+ await start();await login()
+ const dash=await call('@dashboard')
+ assert.equal(dash.links.find(x=>x.title==='Viagem').album,'Viagem','migração preserva álbum')
+ assert.equal(dash.links.find(x=>x.title==='Viagem').share_url,'','migração cria share_url vazio')
+ link=savedLink
+ assert.equal((await call('info')).shareUrl,'')
+ })
  await t.test('extensão, assinatura e cota',async()=>{
  await call('start',{...meta,name:'a.exe'},400);await call('start',{...meta,size:2**31},507)
  id=(await call('start',{...meta,size:20})).id;await call('part',Buffer.alloc(20),415)

@@ -165,7 +165,7 @@ fase 2 (login standalone → foto de teste → conferir o álbum **PhotoHub
 Standalone** no Google Fotos). O token do teste anterior já foi consumido/
 expirou; é só entrar de novo.
 
-### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.2`, versionCode 7; melhorias na `2.1`, versionCode 8; correções na `2.2`, versionCode 9)
+### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.2`, versionCode 7; melhorias na `2.1`, versionCode 8; correções na `2.2`, versionCode 9; miniaturas no portal na `2.3`, versionCode 10; pacote completo na `2.4`, versionCode 11)
 
 Confirmado no Moto G9 Play com o `1.3-proto`: login standalone e foto de
 teste fecharam o ciclo — álbum **PhotoHub Standalone** criado, qualidade
@@ -228,7 +228,7 @@ dentro do app, sem Termux:
   a rede permitir saída TCP/853); o cgo conserta a resolução dos hosts
   seguintes via DNS do sistema.
 
-Compilar a 2.2:
+Compilar a 2.4:
 
 ```bash
 bash build-gotohp.sh       # libgotohp.so (cgo+NDK)
@@ -243,7 +243,7 @@ teste continuam funcionando como antes.
 
 Roteiro de teste no aparelho:
 
-1. Instale o APK 2.2 por cima do atual (mesma assinatura) e abra o app.
+1. Instale o APK 2.4 por cima do atual (mesma assinatura) e abra o app.
    A conta standalone já conectada continua valendo.
 2. Toque em **Ligar servidor** e aceite a permissão de notificações. Deve
    aparecer a notificação fixa "PhotoHub rodando".
@@ -332,3 +332,46 @@ Correções da 2.2:
 - **Live Photo no iPhone**: pelo seletor do navegador só a foto é enviada;
   o portal mostra a dica de exportar HEIC + MOV pelo app Arquivos e
   selecionar os dois para o pareamento funcionar.
+
+Miniaturas no portal (2.3):
+
+- Cada card de upload da página do link mostra uma **miniatura** quadrada à
+  esquerda: imagem exibível no navegador (JPG/PNG/WebP/GIF/AVIF; HEIC é
+  tentado e cai para ícone se o navegador não renderizar) via
+  `URL.createObjectURL` do arquivo local — nada extra é enviado ao
+  servidor. Vídeo mostra um frame (`<video muted preload="metadata">`);
+  RAW/DNG e demais formatos sem suporte mostram ícone com o tipo.
+- Uma miniatura pequena (canvas ~160px, JPEG com teto de ~60 mil
+  caracteres) é guardada junto do registro local do upload
+  (`localStorage`, por link, limpeza após 30 dias), então o card restaurado
+  após atualizar a página continua com imagem. Se estourar a quota do
+  `localStorage`, as miniaturas mais antigas são descartadas primeiro — o
+  upload nunca quebra por causa da miniatura. Object URLs são revogadas
+  quando o card sai da página. O visual do app Android não mudou nesta
+  versão.
+
+Pacote 2.4 (versionCode 11):
+
+- **Portal**: miniaturas nos cards (2.3) + velocidade/ETA por arquivo e
+  total da sessão; bloco de conclusão "Tudo salvo no Google Fotos" com
+  resumo (arquivos, total, espaço liberável), botão "Apagar do aparelho"
+  com guia por sistema (o navegador não apaga da galeria sozinho) e
+  "Já apaguei" limpando os cards confirmados. CSP liberou `img-src data:
+  blob:`/`media-src blob:` para as miniaturas.
+- **Link do álbum compartilhado**: o gotohp não gera link compartilhável,
+  então é campo manual opcional por link de convite (app e painel web),
+  validado como URL https, coluna `share_url` com migração segura nos dois
+  modos; o portal mostra "Ver suas fotos no Google Fotos" ao concluir.
+- **Avisos no app**: banner quando o túnel cai/erro (com "Entendi") e
+  quando o espaço livre fica <2 GiB ou <10% do total.
+- **Backup próprio**: seção no app para backup das próprias fotos/vídeos na
+  própria conta Google, direto do aparelho (sem servidor): login standalone
+  existente, seleção múltipla (galeria e arquivos, formatos do portal),
+  álbum opcional com reuso de album key, lotes de até 20 com
+  `--threads 4`, Live Photo pareada, progresso por arquivo e total,
+  cancelar seguro, retry sem re-selecionar, confirmação só com prova do
+  JSON, cópia temporária apagada após confirmar e "Apagar do aparelho" só
+  dos confirmados via `MediaStore.createDeleteRequest` (Android 11+,
+  diálogo do sistema; fallback manual). Limites: só Android, manter o app
+  aberto (sem serviço/WakeLock), seleção em memória da tela, rota não
+  oficial. O visual do app não foi redesenhado nesta versão.

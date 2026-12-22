@@ -31,6 +31,8 @@ final class TunnelManager {
     private static volatile String outputTail = "";
     private static volatile boolean starting;
     private static volatile boolean intentionalStop;
+    /** Túnel estava no ar (com URL) e o processo morreu sem ser desligado. */
+    private static volatile boolean dropped;
     private static volatile long startedAtMs;
 
     private TunnelManager() {
@@ -55,6 +57,11 @@ final class TunnelManager {
 
     static boolean isStarting() {
         return starting;
+    }
+
+    /** Caiu depois de estar ligado (diferente de nem ter subido). */
+    static boolean hasDropped() {
+        return dropped;
     }
 
     /** Últimas linhas da saída do cloudflared (diagnóstico na UI). */
@@ -87,6 +94,7 @@ final class TunnelManager {
         outputTail = "";
         starting = true;
         intentionalStop = false;
+        dropped = false;
         startedAtMs = System.currentTimeMillis();
         try {
             ProcessBuilder builder = new ProcessBuilder(
@@ -163,18 +171,35 @@ final class TunnelManager {
             }
         } catch (Exception ignored) {
         }
-        starting = false;
-        if (publicUrl.isEmpty() && !intentionalStop) {
-            String detail;
-            synchronized (tail) {
-                detail = tail.toString().trim();
-            }
-            if (detail.length() > 800) detail = detail.substring(detail.length() - 800);
-            lastError = "O túnel não subiu."
-                    + (detail.isEmpty() ? "" : "\n" + detail);
-        }
+        boolean wasUp = !publicUrl.isEmpty();
         synchronized (TunnelManager.class) {
+            // Se outro túnel já foi iniciado, este leitor antigo não pode
+            // sobrescrever o estado dele.
+            boolean superseded = process != null && process != running;
+            if (!superseded) starting = false;
             if (process == running) process = null;
+            if (!superseded && !intentionalStop
+                    && (wasUp || lastError.isEmpty())) {
+                String detail;
+                synchronized (tail) {
+                    detail = tail.toString().trim();
+                }
+                if (detail.length() > 800) {
+                    detail = detail.substring(detail.length() - 800);
+                }
+                if (wasUp) {
+                    dropped = true;
+                    lastError = "O túnel público caiu (o cloudflared "
+                            + "encerrou). Os links públicos pararam de "
+                            + "abrir; religue o túnel para gerar uma URL "
+                            + "nova."
+                            + (detail.isEmpty() ? "" : "\n" + detail);
+                } else {
+                    lastError = "O túnel não subiu."
+                            + (detail.isEmpty() ? "" : "\n" + detail);
+                }
+            }
+            if (!superseded) publicUrl = "";
         }
     }
 
@@ -182,6 +207,8 @@ final class TunnelManager {
         intentionalStop = true;
         starting = false;
         publicUrl = "";
+        lastError = "";
+        dropped = false;
         if (process != null) {
             process.destroy();
             try {

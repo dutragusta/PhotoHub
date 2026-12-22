@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 
 import java.io.File;
+import java.net.URI;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
@@ -20,7 +21,7 @@ import java.util.List;
 final class HubDb extends SQLiteOpenHelper {
 
     static final class Link {
-        String id, title, album;
+        String id, title, album, shareUrl;
         long expires, cap;
         int active;
     }
@@ -47,7 +48,8 @@ final class HubDb extends SQLiteOpenHelper {
     @Override
     public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE IF NOT EXISTS links(id TEXT PRIMARY KEY,title TEXT,"
-                + "album TEXT,expires INTEGER,cap INTEGER,active INTEGER DEFAULT 1)");
+                + "album TEXT,expires INTEGER,cap INTEGER,active INTEGER DEFAULT 1,"
+                + "share_url TEXT)");
         db.execSQL("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,link TEXT,name TEXT,"
                 + "size INTEGER,off INTEGER DEFAULT 0,state TEXT DEFAULT 'recebendo',"
                 + "updated INTEGER,digest TEXT,tries INTEGER DEFAULT 0,due INTEGER DEFAULT 0,"
@@ -77,6 +79,8 @@ final class HubDb extends SQLiteOpenHelper {
         onCreate(db);
         // Migrações equivalentes às do server.mjs, por segurança.
         boolean albumColumnNew = addColumnIfMissing(db, "links", "album");
+        // Link do álbum compartilhado (opcional), mesma coluna do server.mjs.
+        addColumnIfMissing(db, "links", "share_url");
         addColumnIfMissing(db, "jobs", "mediakey");
         addColumnIfMissing(db, "jobs", "device_id");
         addColumnIfMissing(db, "jobs", "device_name");
@@ -86,6 +90,7 @@ final class HubDb extends SQLiteOpenHelper {
             db.execSQL("UPDATE links SET album=title WHERE album IS NULL");
         }
         db.execSQL("UPDATE links SET album='' WHERE album IS NULL");
+        db.execSQL("UPDATE links SET share_url='' WHERE share_url IS NULL");
     }
 
     /** Retorna true se a coluna foi criada agora (migração antiga). */
@@ -113,11 +118,43 @@ final class HubDb extends SQLiteOpenHelper {
 
     // ---------- links ----------
 
+    /**
+     * Normaliza o link do álbum compartilhado: vazio vira "" (sem link);
+     * preenchido precisa ser https válida, até 500 caracteres e sem
+     * espaços. Retorna null se inválido.
+     */
+    static String normalizeShareUrl(String raw) {
+        String value = raw == null ? "" : raw.trim();
+        if (value.isEmpty()) return "";
+        if (value.length() > 500) return null;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c <= ' ' || c == 0x7f) return null;
+        }
+        try {
+            URI uri = new URI(value);
+            if (!"https".equalsIgnoreCase(uri.getScheme())
+                    || uri.getHost() == null || uri.getHost().isEmpty()
+                    || uri.getUserInfo() != null) {
+                return null;
+            }
+        } catch (Exception e) {
+            return null;
+        }
+        return value;
+    }
+
     synchronized Link createLink(String title, String album, int days, int gb) {
+        return createLink(title, album, days, gb, "");
+    }
+
+    synchronized Link createLink(String title, String album, int days, int gb,
+                                 String shareUrl) {
         Link link = new Link();
         link.id = token();
         link.title = title;
         link.album = album;
+        link.shareUrl = shareUrl == null ? "" : shareUrl;
         link.expires = now() + 86400L * days;
         link.cap = gb * (1L << 30);
         link.active = 1;
@@ -125,6 +162,7 @@ final class HubDb extends SQLiteOpenHelper {
         values.put("id", link.id);
         values.put("title", link.title);
         values.put("album", link.album);
+        values.put("share_url", link.shareUrl);
         values.put("expires", link.expires);
         values.put("cap", link.cap);
         values.put("active", 1);
@@ -140,6 +178,9 @@ final class HubDb extends SQLiteOpenHelper {
         link.expires = c.getLong(c.getColumnIndexOrThrow("expires"));
         link.cap = c.getLong(c.getColumnIndexOrThrow("cap"));
         link.active = c.getInt(c.getColumnIndexOrThrow("active"));
+        int shareCol = c.getColumnIndex("share_url");
+        link.shareUrl = shareCol >= 0 ? c.getString(shareCol) : "";
+        if (link.shareUrl == null) link.shareUrl = "";
         if (link.album == null) link.album = "";
         if (link.title == null || link.title.isEmpty()) link.title = "Envio de fotos";
         return link;

@@ -2,7 +2,7 @@
 
 Portal de recebimento privado por convite. O Node.js roda no Termux e usa SQLite integrado. O adaptador chama o gotohp-cli em Debian ARM64 via PRoot, que executa programas Linux no Android sem root. O pacote contém o código do PhotoHub. O CLI é um projeto independente baixado e compilado no aparelho.
 
-## Modo standalone: tudo no APK, sem Termux (2.2)
+## Modo standalone: tudo no APK, sem Termux (2.4)
 
 A partir da versão 2.0, o app Android (`android-login/`) também roda o
 PhotoHub inteiro sozinho, sem Termux/proot/Debian: portal de convidados,
@@ -13,7 +13,7 @@ são separados.
 
 Uso rápido:
 
-1. Instale o APK 2.2 no aparelho servidor (ex.: Moto G9 Play), abra o app e
+1. Instale o APK 2.4 no aparelho servidor (ex.: Moto G9 Play), abra o app e
    toque em **Entrar com Google (standalone)** para conectar a conta dedicada.
 2. Toque em **Ligar servidor** (notificação fixa "PhotoHub rodando"; o
    aparelho precisa ficar ligado, na tomada e com internet) e aceite a
@@ -41,7 +41,11 @@ Uso rápido:
    arquivos** (inclui RAW/HEIC/DNG e formatos menos comuns). Cada envio tem
    botão **Cancelar** enquanto ainda não foi salvo no Google Fotos, e os
    cards **continuam na página após atualizar** (o portal guarda os envios
-   no navegador e reconsulta o status). Ela aguarda o "✅ Salvo no álbum —
+   no navegador e reconsulta o status). Cada card mostra a **miniatura** da
+   foto (ou um frame do vídeo; RAW/DNG/HEIC sem suporte no navegador mostra
+   um ícone com o tipo) — a miniatura vem do arquivo local da pessoa, nada
+   extra é enviado ao servidor, e uma versão pequena fica guardada no
+   navegador para o card restaurado continuar com imagem. Ela aguarda o "✅ Salvo no álbum —
    pode apagar do celular" (confirmação automática só com prova no JSON do
    gotohp, igual ao modo Termux). No painel do app, os recebimentos são
    **agrupados por dispositivo** — nome fixo derivado do navegador (ex.:
@@ -50,7 +54,26 @@ Uso rápido:
    **barra de progresso** com %. O envio funciona tanto pelo túnel HTTPS
    quanto pelo link HTTP da rede local. O botão **Limpar recebimentos**
    apaga registros/arquivos de envios parados, com falha, em revisão e
-   confirmados, preservando fila e envio em andamento.
+   confirmados, preservando fila e envio em andamento. Durante o envio, o
+   card mostra **velocidade e tempo restante** (ex.: "2,4 MB/s · faltam
+   ~3 min"). Quando tudo confirma, aparece o bloco **"Tudo salvo no Google
+   Fotos"** com o resumo e o botão **Apagar do aparelho**, que abre o passo
+   a passo do sistema da pessoa (o navegador não consegue apagar fotos da
+   galeria sozinho) com as miniaturas do que apagar. Na criação do link dá
+   para informar o **link do álbum compartilhado** (opcional, https — o
+   gotohp não gera link compartilhável; compartilhe o álbum no Google
+   Fotos e cole aqui): ao concluir, a pessoa vê **"Ver suas fotos no
+   Google Fotos"**. O painel do app avisa se o **túnel cair** ou se o
+   **espaço livre** do aparelho ficar baixo (<2 GiB ou <10%).
+6. **Backup próprio** (seção no app): quem instalar o PhotoHub no próprio
+   Android pode fazer backup das próprias fotos/vídeos na **própria conta
+   Google**, direto do aparelho, sem servidor de terceiros — login
+   standalone (a credencial fica só no aparelho), seleção múltipla da
+   galeria/arquivos, álbum opcional (vazio = biblioteca), fila com
+   progresso, confirmação só com prova do gotohp e, no fim, botão
+   **Apagar do aparelho** para os confirmados (diálogo do sistema no
+   Android 11+; antes disso, instrução manual). Só Android, app aberto
+   durante o envio, rota não oficial como o resto.
 
 Detalhes de implementação, compilação (`build-gotohp.sh`,
 `build-cloudflared.sh`, `build-zxing.sh`, `build-apk.sh`), roteiro de teste completo e
@@ -126,8 +149,8 @@ Verifique se `dpkg --print-architecture` mostra aarch64. O script exige ambiente
 ```bash
 cd ~/PhotoHub
 bash build-cli.sh
-./cli.sh upload --help
-./cli.sh creds --help
+bash cli.sh upload --help
+bash cli.sh creds --help
 ```
 
 A receita experimental fixa a tag v0.11.1, verifica o marcador de compilação cli, tenta uma compilação Go para Linux ARM64 sem CGO e limita paralelismo. Verifique as mensagens do compilador se dependências, versão de Go ou requisitos do projeto mudarem. Não use binários amd64 diretamente no ARM64. Se houver falha, mantenha o backup desativado.
