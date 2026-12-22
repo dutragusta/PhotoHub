@@ -29,12 +29,48 @@ CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,link TEXT,name TEXT,size INT
 CREATE UNIQUE INDEX IF NOT EXISTS dedup ON jobs(digest) WHERE digest IS NOT NULL;
 CREATE INDEX IF NOT EXISTS queue ON jobs(state,due);`)
 const run=(q,...a)=>db.prepare(q).run(...a),one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a)
+for(const [table,col] of [['links','album'],['jobs','mediakey']])
+ if(!all(`PRAGMA table_info(${table})`).some(c=>c.name===col))db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} TEXT`)
+run("UPDATE links SET album=title WHERE album IS NULL OR album=''")
 const job=id=>one('SELECT * FROM jobs WHERE id=?',id)
 const chunk=2**21, GiB=2**30
 const check=(ok,status=400,message='Dados inválidos')=>{if(!ok)throw Object.assign(Error(message),{status})}
-const media={jpg:'ffd8ff',jpeg:'ffd8ff',png:'89504e470d0a1a0a',webp:'52494646',mp4:'',mov:'',heic:'',heif:'',m4v:''}
+const media=new Set(('avif bmp gif heic heif ico jpg jpeg png tif tiff webp dng cr2 cr3 nef arw orf raf rw2 pef sr2 '+
+ '3gp 3g2 asf avi divx m2t m2ts m4v mkv mmv mod mov mp4 mpg mpeg mts tod wmv ts webm').split(' '))
+const extOf=name=>String(name).toLowerCase().split('.').pop()
+const stemOf=name=>String(name).replace(/\.[^.]*$/,'').toLowerCase()
 function valid(buf,ext){
- return media[ext]?buf.toString('hex').startsWith(media[ext])&&(ext!=='webp'||buf.toString('ascii',8,12)==='WEBP'):buf.toString('ascii',4,8)==='ftyp'
+ const hex=buf.toString('hex'),ascii=(a,b)=>buf.toString('ascii',a,b),ftyp=ascii(4,8)==='ftyp'
+ const tiff=hex.startsWith('49492a00')||hex.startsWith('4d4d002a')||hex.startsWith('49495500')||hex.startsWith('4d4d0055')
+ switch(ext){
+ case 'jpg':case 'jpeg':return hex.startsWith('ffd8ff')
+ case 'png':return hex.startsWith('89504e470d0a1a0a')
+ case 'gif':return ['GIF87a','GIF89a'].includes(ascii(0,6))
+ case 'webp':return ascii(0,4)==='RIFF'&&ascii(8,12)==='WEBP'
+ case 'bmp':return ascii(0,2)==='BM'
+ case 'ico':return hex.startsWith('00000100')
+ case 'tif':case 'tiff':case 'dng':case 'cr2':case 'nef':case 'arw':case 'orf':case 'rw2':case 'pef':case 'sr2':return tiff
+ case 'raf':return ascii(0,8)==='FUJIFILM'
+ case 'cr3':return ftyp&&ascii(8,11)==='crx'
+ case 'avif':return ftyp&&['avif','avis'].includes(ascii(8,12))
+ case 'heic':case 'heif':case 'mp4':case 'mov':case 'm4v':case '3gp':case '3g2':return ftyp
+ case 'mkv':case 'webm':return hex.startsWith('1a45dfa3')
+ case 'avi':return ascii(0,4)==='RIFF'&&ascii(8,12)==='AVI '
+ case 'divx':return ascii(0,4)==='RIFF'
+ case 'mpg':case 'mpeg':case 'mod':return hex.startsWith('000001ba')||hex.startsWith('000001b3')
+ case 'wmv':case 'asf':return hex.startsWith('3026b2758e66cf11a6d900aa0062ce6c')
+ case 'ts':case 'mts':case 'm2t':case 'm2ts':case 'tod':return buf[0]===0x47&&(buf.length<189||buf[188]===0x47||buf[192]===0x47)
+ default: // sem assinatura simples conhecida (ex.: mmv): aceita pela extensão,
+  // mas recusa executável/script óbvio disfarçado
+  return !(ascii(0,2)==='MZ'||hex.startsWith('7f454c46')||ascii(0,2)==='#!'||ascii(0,5)==='<?php'||ascii(0,1)==='<')
+ }
+}
+const pairPhoto=new Set(['heic','heif','jpg','jpeg']),pairVideo=new Set(['mov','mp4'])
+const pairable=name=>pairPhoto.has(extOf(name))||pairVideo.has(extOf(name))
+const pairWait=Number(env.PH_PAIR_WAIT??60)
+function pairOf(j,states){
+ return all(`SELECT * FROM jobs WHERE link=? AND id!=? AND state IN (${states.map(()=>'?').join(',')})`,j.link,j.id,...states)
+  .find(o=>stemOf(o.name)===stemOf(j.name)&&((pairPhoto.has(extOf(j.name))&&pairVideo.has(extOf(o.name)))||(pairVideo.has(extOf(j.name))&&pairPhoto.has(extOf(o.name)))))
 }
 async function hash(id){
  const h=crypto.createHash('sha256')
@@ -51,15 +87,20 @@ async function finish(j){
  if(prior){
  run("UPDATE jobs SET state='duplicado',note=? WHERE id=?",prior.id,j.id)
  fs.rmSync(file(j.id),{force:true})
- }else run("UPDATE jobs SET state='fila',digest=? WHERE id=?",digest,j.id)
+ }else{
+ const partner=pairable(j.name)?pairOf(j,['fila']):null
+ if(partner)run('UPDATE jobs SET due=0 WHERE id=?',partner.id)
+ run("UPDATE jobs SET state='fila',digest=?,due=? WHERE id=?",digest,pairable(j.name)&&!partner?now()+pairWait:0,j.id)
+ }
  }finally{busy.delete(j.id)}
 }
 function clean(){
  run("UPDATE jobs SET state='expirado' WHERE state='recebendo' AND off<size AND updated<?",now()-86400)
- for(const j of all("SELECT id FROM jobs WHERE state IN ('confirmado','expirado','duplicado') AND note!='limpo'")){
+ for(const j of all("SELECT id,state FROM jobs WHERE state IN ('confirmado','expirado','duplicado')")){
+ if(j.state!=='duplicado'&&!fs.existsSync(file(j.id)))continue
  fs.rmSync(file(j.id),{force:true})
- if(job(j.id).state==='duplicado')run("UPDATE jobs SET note='limpo',state='cópia' WHERE id=?",j.id)
- else run("UPDATE jobs SET note='limpo' WHERE id=?",j.id)
+ if(j.state==='duplicado')run("UPDATE jobs SET note='limpo',state='cópia' WHERE id=?",j.id)
+ else if(j.state==='expirado')run("UPDATE jobs SET note='limpo' WHERE id=?",j.id)
  }
 }
 run("UPDATE jobs SET state='revisar',note='Interrupção durante o envio' WHERE state='enviando'")
@@ -89,20 +130,69 @@ if(env.PH_BACKUP==='1'){
  enabled=true
  }catch{console.error('CLI incompatível ou ausente. Fila pausada.')}
 }
+function parseSummary(out){
+ const text=String(out||'')
+ for(let i=text.lastIndexOf('{');i>=0;i=text.lastIndexOf('{',i-1)){
+ try{const j=JSON.parse(text.slice(i));if(Array.isArray(j.results))return j}catch{}
+ }
+ return null
+}
+function safeName(name){
+ const base=path.basename(String(name)).replace(/[\0-\x1f/\\]/g,'_').trim()
+ return base&&base!=='.'&&base!=='..'?base:'arquivo'
+}
 async function work(){
  if(working||!enabled)return
- const j=one("SELECT * FROM jobs WHERE state='fila' AND due<=? ORDER BY rowid LIMIT 1",now())
- if(!j)return
+ const first=one("SELECT * FROM jobs WHERE state='fila' AND due<=? ORDER BY rowid LIMIT 1",now())
+ if(!first)return
+ const partner=pairable(first.name)?pairOf(first,['fila']):null
+ const batch=partner?[first,partner]:[first]
  working=true
- run("UPDATE jobs SET state='enviando',tries=tries+1 WHERE id=?",j.id)
+ const stage=file('.upload-'+token())
  try{
- if(await hash(j.id)!==j.digest)throw Error('integridade')
- await execute(cliParts[0],cliArgs(['upload',file(j.id),'--threads','1']),{timeout:3600000,maxBuffer:16*1024*1024})
- run("UPDATE jobs SET state='revisar',note='CLI retornou 0. Confira no Google Fotos.' WHERE id=?",j.id)
+ for(const j of batch)run("UPDATE jobs SET state='enviando',tries=tries+1 WHERE id=?",j.id)
+ for(const j of batch)if(await hash(j.id)!==j.digest)throw Object.assign(Error('integridade'),{jobId:j.id})
+ fs.mkdirSync(stage,{mode:0o700})
+ const paths=batch.map(j=>{
+ let dest=path.join(stage,safeName(j.name)),n=1
+ while(fs.existsSync(dest))dest=path.join(stage,safeName(j.name).replace(/(\.[^.]*)$/,'-'+(++n)+'$1'))
+ try{fs.linkSync(file(j.id),dest)}catch{fs.copyFileSync(file(j.id),dest)}
+ return dest
+ })
+ const link=one('SELECT * FROM links WHERE id=?',first.link)
+ const album=(link?.album||link?.title||'PhotoHub')
+ const args=['upload',...paths,'--threads','1','--no-tui','--album',album,...(partner?['--pair-live-photos']:[])]
+ let stdout='',cliError=null
+ try{stdout=(await execute(cliParts[0],cliArgs(args),{timeout:3600000,maxBuffer:16*1024*1024})).stdout}
+ catch(e){cliError=e;stdout=e.stdout||''}
+ const summary=parseSummary(stdout)
+ if(!summary){
+ if(cliError)throw cliError
+ for(const j of batch)run("UPDATE jobs SET state='revisar',note='CLI retornou 0 sem confirmação. Confira no Google Fotos.' WHERE id=?",j.id)
+ return
+ }
+ const resultFor=j=>summary.results.find(r=>(r.paths||[r.path]).some(p=>path.basename(p||'')===path.basename(paths[batch.indexOf(j)])))
+ for(const j of batch){
+ const r=resultFor(j)
+ if(summary.album?.error){
+ run("UPDATE jobs SET state='revisar',note=?,mediakey=? WHERE id=?",'Enviado, mas o álbum falhou: confira no Google Fotos',r?.mediaKey||null,j.id)
+ }else if(r?.success&&r.mediaKey){
+ run("UPDATE jobs SET state='confirmado',note='salvo no álbum',mediakey=? WHERE id=?",r.mediaKey,j.id)
+ }else if(r?.skipped&&r.skipCode==='remote-duplicate'){
+ run("UPDATE jobs SET state='confirmado',note='já estava no Google Fotos',mediakey=? WHERE id=?",r.mediaKey||null,j.id)
+ }else{
+ const again=j.tries<4
+ run('UPDATE jobs SET state=?,note=?,due=? WHERE id=?',again?'fila':'falha','Falha no CLI',now()+Number(env.PH_DELAY||30)*2**j.tries,j.id)
+ }
+ }
+ clean()
  }catch(e){
+ for(const j of batch){
+ if(job(j.id).state!=='enviando')continue
  const again=j.tries<4&&Number.isInteger(e.code)
  run('UPDATE jobs SET state=?,note=?,due=? WHERE id=?',again?'fila':'falha',e.message==='integridade'?'Integridade divergente':'Falha no CLI '+(e.code||'ou interrupção'),now()+Number(env.PH_DELAY||30)*2**j.tries,j.id)
- }finally{working=false}
+ }
+ }finally{fs.rmSync(stage,{recursive:true,force:true});working=false}
 }
 setInterval(()=>work().catch(console.error),1000)
 setInterval(clean,60000)
@@ -152,8 +242,9 @@ function serve(privatePort,port){
  check(sessions.get(sid)>now(),401,'Entre novamente')
  if(u==='/logout'){sessions.delete(sid);return send({})}
  if(u==='/create'){
- check(typeof b.title==='string'&&b.title.trim()&&b.title.length<=80&&Number.isInteger(b.days)&&b.days>0&&b.days<=365&&Number.isInteger(b.gb)&&b.gb>0&&b.gb<=100)
- run('INSERT INTO links(id,title,expires,cap) VALUES(?,?,?,?)',token(),b.title,now()+86400*b.days,b.gb*GiB)
+ const album=typeof b.album==='string'&&b.album.trim()?b.album.trim():(typeof b.title==='string'?b.title.trim():'')
+ check(typeof b.title==='string'&&b.title.trim()&&b.title.length<=80&&album.length<=80&&!/^auto$/i.test(album)&&Number.isInteger(b.days)&&b.days>0&&b.days<=365&&Number.isInteger(b.gb)&&b.gb>0&&b.gb<=100)
+ run('INSERT INTO links(id,title,album,expires,cap) VALUES(?,?,?,?,?)',token(),b.title.trim(),album,now()+86400*b.days,b.gb*GiB)
  }else if(u==='/revoke')run('UPDATE links SET active=0 WHERE id=?',b.id)
  else if(u==='/retry')run("UPDATE jobs SET state='fila',tries=0,due=0,note='' WHERE id=? AND state IN ('falha','revisar')",b.id)
  else if(u==='/confirm'){
@@ -174,12 +265,12 @@ function serve(privatePort,port){
  }catch{}
  return send({ok:true,account})
  }else check(u==='/dashboard',404)
- return send({enabled,base:env.PH_URL||'http://127.0.0.1:'+front,links:all('SELECT * FROM links ORDER BY rowid DESC'),jobs:all('SELECT id,name,size,state,tries,note,link FROM jobs ORDER BY rowid DESC LIMIT 200 OFFSET ?',Math.max(0,Number(b.page)||0)*200),counts:all('SELECT state,count(*) n FROM jobs GROUP BY state')})
+ return send({enabled,base:env.PH_URL||'http://127.0.0.1:'+front,links:all('SELECT * FROM links ORDER BY rowid DESC'),jobs:all('SELECT id,name,size,state,tries,note,link,mediakey FROM jobs ORDER BY rowid DESC LIMIT 200 OFFSET ?',Math.max(0,Number(b.page)||0)*200),counts:all('SELECT state,count(*) n FROM jobs GROUP BY state')})
  }
- if(u==='/info')return send({title:link.title,chunk})
+ if(u==='/info')return send({title:link.title,album:link.album||link.title,chunk})
  if(u==='/start'){
- const ext=String(b.name).toLowerCase().split('.').pop()
- check(typeof b.name==='string'&&b.name.length<=240&&Object.hasOwn(media,ext)&&Number.isSafeInteger(b.size)&&b.size>=12&&b.size<=4*GiB,400,'Formato ou tamanho inválido')
+ const ext=extOf(b.name)
+ check(typeof b.name==='string'&&b.name.length<=240&&media.has(ext)&&Number.isSafeInteger(b.size)&&b.size>=12&&b.size<=4*GiB,400,'Formato ou tamanho inválido')
  const usage=one("SELECT count(*) n,coalesce(sum(size),0) total FROM jobs WHERE link=? AND state!='expirado'",link.id)
  const stat=fs.statfsSync(root)
  const reserved=one("SELECT coalesce(sum(size-off),0) n FROM jobs WHERE state='recebendo'").n
@@ -205,7 +296,7 @@ function serve(privatePort,port){
  const fresh=job(j.id)
  if(fresh.off===fresh.size&&fresh.state==='recebendo')await finish(fresh)
  const current=job(j.id)
- return send({off:current.off,expired:current.state==='expirado'})
+ return send({off:current.off,expired:current.state==='expirado',state:current.state,name:current.name,note:current.note,album:link.album||link.title})
  }catch(e){if(!e.status&&!(e instanceof SyntaxError))console.error(e.code||e.name)
  send({error:e.status?e.message:'Falha ao processar solicitação'},e.status||(e instanceof SyntaxError?400:500))}
  })

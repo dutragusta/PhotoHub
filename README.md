@@ -123,7 +123,17 @@ sed -i 's/^PH_BACKUP=.*/PH_BACKUP=1/' ~/.photohub/config
 bash start.sh
 ```
 
-O painel informa se a ajuda do CLI respondeu. Isso não prova autenticação. Cada item é enviado separadamente pelo nome interno aleatório com a extensão original. O nome original permanece no painel. Eventos agrupam os links localmente e não criam álbuns remotos. Live Photos não são emparelhadas.
+O painel informa se a ajuda do CLI respondeu. Isso não prova autenticação.
+
+### Álbum por link e confirmação automática
+
+Cada link de convite tem um **álbum** no Google Fotos (campo no painel; se ficar vazio, usa o nome do evento). O worker envia com `gotohp-cli upload --album "<álbum>"`, que cria o álbum se ele ainda não existir, e preserva o **nome original** do arquivo no upload. A página do convidado mostra em qual álbum as fotos vão cair.
+
+O CLI roda com `--no-tui` e devolve um JSON final. Só com prova nesse JSON o PhotoHub confirma sozinho: sucesso com `mediaKey` (ou duplicado remoto) marca o job como `confirmado`, grava a `mediaKey`, apaga a cópia local e a página do convidado mostra **“✅ Salvo no álbum — pode apagar do celular”**. Se o álbum falhar, o JSON não vier ou algo ficar ambíguo, o job vai para `revisar`, a cópia local é mantida e a página avisa para **não apagar ainda**. Falha do CLI continua com as tentativas automáticas.
+
+### Live Photos
+
+Se o mesmo link receber um par com o mesmo nome-base — foto `IMG_1234.heic` (ou `.jpg`) e vídeo `IMG_1234.mov` (ou `.mp4`) — os dois sobem juntos com `--pair-live-photos` e viram uma Live Photo no Google Fotos. Para dar tempo de o par chegar, um arquivo “pareável” espera até 60 segundos na fila antes de subir sozinho. Atenção: pelo navegador do iPhone, ao selecionar uma Live Photo normalmente só a foto é enviada (o vídeo pareado não vai junto); para parear, envie os dois arquivos (por exemplo, exportando os originais pelo app Arquivos).
 
 ## Compartilhar fora de casa
 
@@ -145,7 +155,7 @@ Opcionalmente instale e abra Termux:Boot da mesma origem do Termux. Execute `bas
 
 - Envio em partes sequenciais de 2 MiB. Até 4 GiB por arquivo e 3.000 recebimentos não expirados por convite. A cota do link conta também duplicatas e itens já processados. Reserva de 512 MiB livres para o sistema. Os limites não substituem monitoramento.
 - Selecione o mesmo arquivo no mesmo navegador e origem para retomar. A página compara SHA-256 das partes anteriores. O navegador precisa de HTTPS ou localhost e armazenamento local. Partes incompletas expiram após 24 horas sem atividade. Convites vencidos exigem novo envio.
-- O servidor verifica extensão e assinatura inicial. Não decodifica toda a mídia e não inclui antivírus. Use apenas com convidados conhecidos. SQLite e arquivos ficam em ~/.photohub, sem criptografia própria. Guarde backup protegido dessa pasta com o serviço parado.
+- Formatos aceitos (até 4 GiB por arquivo): fotos AVIF, BMP, GIF, HEIC, HEIF, ICO, JPG/JPEG, PNG, TIF/TIFF, WebP, DNG e RAW (CR2, CR3, NEF, ARW, ORF, RAF, RW2, PEF, SR2); vídeos 3GP, 3G2, ASF, AVI, DIVX, M2T, M2TS, M4V, MKV, MMV, MOD, MOV, MP4, MPG/MPEG, MTS, TOD, WMV, TS e WebM. O servidor verifica extensão e assinatura inicial (magic bytes) onde há assinatura conhecida; formatos sem assinatura simples são aceitos pela extensão, recusando executável/script óbvio disfarçado. Não decodifica toda a mídia e não inclui antivírus. Use apenas com convidados conhecidos. SQLite e arquivos ficam em ~/.photohub, sem criptografia própria. Guarde backup protegido dessa pasta com o serviço parado.
 - Uma cópia idêntica é descartada depois de comparar o SHA-256 com um item já registrado. Se o original falhou, reenvie o primeiro item. Registros confirmados continuam participando da deduplicação mesmo se alguém apagar a foto na nuvem.
 - O worker revalida o conteúdo e processa um item por vez. Falhas com código de saída diferente de zero têm até cinco tentativas totais com intervalos de 30, 60, 120 e 240 segundos. Timeout de uma hora, erros de execução e falhas de integridade exigem revisão. Reenvio manual reinicia o contador.
 - Código zero ou reinício durante envio levam a “revisar”. Confira a mídia na conta correta. Se faltar, use Reenviar. Se estiver acessível, use Confirmar backup para registrar e apagar a cópia local. A limpeza roda também na inicialização. Nunca confirme só pelo nome se houver fotos parecidas.

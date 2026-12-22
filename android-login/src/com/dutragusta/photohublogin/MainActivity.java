@@ -4,12 +4,16 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
+import android.database.Cursor;
+import android.net.Uri;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PersistableBundle;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.InputType;
 import android.view.View;
@@ -26,9 +30,12 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -56,6 +63,7 @@ public class MainActivity extends Activity {
     private static final String PHOTOHUB_BASE = "http://127.0.0.1:8788";
     private static final long POLL_MS = 1000;
     private static final long TIMEOUT_MS = 15 * 60 * 1000;
+    private static final int PICK_TEST_FILE = 42;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
@@ -66,11 +74,14 @@ public class MainActivity extends Activity {
     private Button loginButton;
     private Button retryButton;
     private Button copyButton;
+    private Button standaloneLoginButton;
+    private Button standaloneUploadButton;
     private WebView webView;
 
     private String sessionKey;
     private String pendingToken;
     private boolean capturing;
+    private boolean standaloneFlow;
     private long captureDeadline;
 
     private final Runnable pollCookies = new Runnable() {
@@ -146,7 +157,9 @@ public class MainActivity extends Activity {
         retryButton.setText("Tentar enviar de novo");
         retryButton.setVisibility(View.GONE);
         retryButton.setOnClickListener(v -> {
-            if (pendingToken != null) sendToken(pendingToken);
+            if (pendingToken == null) return;
+            if (standaloneFlow) sendTokenStandalone(pendingToken);
+            else sendToken(pendingToken);
         });
         column.addView(retryButton);
 
@@ -155,6 +168,28 @@ public class MainActivity extends Activity {
         copyButton.setVisibility(View.GONE);
         copyButton.setOnClickListener(v -> copyToken());
         column.addView(copyButton);
+
+        Button testButton = new Button(this);
+        testButton.setText("Testar gotohp embutido");
+        testButton.setOnClickListener(v -> testEmbeddedGotohp());
+        column.addView(testButton);
+
+        column.addView(text("Modo standalone (sem Termux)", 18, true));
+        column.addView(text(
+                "Protótipo: o gotohp embutido neste app faz o login e o upload "
+                        + "direto, sem o PhotoHub rodando no Termux. A credencial "
+                        + "fica na pasta privada do app, separada da conta do Termux.",
+                15, false));
+
+        standaloneLoginButton = new Button(this);
+        standaloneLoginButton.setText("Entrar com Google (standalone)");
+        standaloneLoginButton.setOnClickListener(v -> startStandaloneLogin());
+        column.addView(standaloneLoginButton);
+
+        standaloneUploadButton = new Button(this);
+        standaloneUploadButton.setText("Enviar foto de teste (standalone)");
+        standaloneUploadButton.setOnClickListener(v -> pickTestFile());
+        column.addView(standaloneUploadButton);
 
         statusView = text("", 15, false);
         column.addView(statusView);
@@ -218,6 +253,7 @@ public class MainActivity extends Activity {
     // ---------- fluxo ----------
 
     private void startFlow() {
+        standaloneFlow = false;
         String password = passwordField.getText().toString();
         if (password.isEmpty()) {
             statusView.setText("Digite a senha do painel do PhotoHub.");
@@ -280,8 +316,13 @@ public class MainActivity extends Activity {
     private void onTokenCaptured(String token) {
         stopCapture();
         pendingToken = token;
-        showHome("Login capturado. Enviando para o PhotoHub local…");
-        sendToken(token);
+        if (standaloneFlow) {
+            showHome("Login capturado. Entregando ao gotohp embutido…");
+            sendTokenStandalone(token);
+        } else {
+            showHome("Login capturado. Enviando para o PhotoHub local…");
+            sendToken(token);
+        }
     }
 
     private void stopCapture() {
@@ -340,6 +381,348 @@ public class MainActivity extends Activity {
         clipboard.setPrimaryClip(clip);
         statusView.setText("Token copiado. Cole no Termux (bash conta.sh) e depois copie "
                 + "qualquer outra coisa para limpar a área de transferência.");
+    }
+
+
+    // ---------- protótipo standalone: gotohp embutido no APK ----------
+
+    private void testEmbeddedGotohp() {
+        File binary = new File(getApplicationInfo().nativeLibraryDir, "libgotohp.so");
+        if (!binary.exists()) {
+            statusView.setText("Este APK não traz o gotohp embutido "
+                    + "(libgotohp.so ausente). Compile com bash build-gotohp.sh "
+                    + "antes do build-apk.sh.");
+            return;
+        }
+        statusView.setText("Executando o gotohp embutido…");
+        new Thread(() -> {
+            StringBuilder report = new StringBuilder();
+            report.append(runEmbedded(binary, new String[]{"creds", "list"}));
+            report.append("\n");
+            report.append(runEmbedded(binary, new String[]{"upload", "--help"}));
+            String text = report.length() > 3000
+                    ? report.substring(0, 3000) + "\n…(truncado)" : report.toString();
+            handler.post(() -> statusView.setText(text));
+        }).start();
+    }
+
+    private File embeddedBinary() {
+        return new File(getApplicationInfo().nativeLibraryDir, "libgotohp.so");
+    }
+
+    private boolean requireEmbedded() {
+        if (embeddedBinary().exists()) return true;
+        statusView.setText("Este APK não traz o gotohp embutido "
+                + "(libgotohp.so ausente). Compile com bash build-gotohp.sh "
+                + "antes do build-apk.sh.");
+        return false;
+    }
+
+    private void setStandaloneEnabled(boolean enabled) {
+        if (standaloneLoginButton != null) standaloneLoginButton.setEnabled(enabled);
+        if (standaloneUploadButton != null) standaloneUploadButton.setEnabled(enabled);
+    }
+
+    // ---------- standalone: login direto no gotohp embutido ----------
+
+    private void startStandaloneLogin() {
+        if (!requireEmbedded()) return;
+        standaloneFlow = true;
+        retryButton.setVisibility(View.GONE);
+        copyButton.setVisibility(View.GONE);
+        pendingToken = null;
+        openGoogleLogin();
+    }
+
+    private void sendTokenStandalone(String token) {
+        retryButton.setVisibility(View.GONE);
+        copyButton.setVisibility(View.GONE);
+        setStandaloneEnabled(false);
+        statusView.setText("Conectando a conta no gotohp embutido…");
+        new Thread(() -> {
+            EmbeddedResult add = runEmbeddedResult(embeddedBinary(),
+                    new String[]{"creds", "add", "-"}, token + "\n", 120);
+            if (add.exitCode == 0 && !add.timedOut) {
+                EmbeddedResult list = runEmbeddedResult(embeddedBinary(),
+                        new String[]{"creds", "list"}, null, 60);
+                String account = parseActiveAccount(list.output);
+                handler.post(() -> {
+                    pendingToken = null;
+                    setStandaloneEnabled(true);
+                    showHome("Conta conectada no modo standalone"
+                            + (account.isEmpty() ? "" : ": " + account)
+                            + ".\n\nAgora toque em \"Enviar foto de teste "
+                            + "(standalone)\" e escolha uma foto descartável. "
+                            + "Ela vai para o álbum \"PhotoHub Standalone\" "
+                            + "no Google Fotos.");
+                });
+            } else {
+                String rawDetail = add.output.replace(token, "[token]").trim();
+                final String detail = rawDetail.length() > 800
+                        ? rawDetail.substring(0, 800) + "…" : rawDetail;
+                handler.post(() -> {
+                    setStandaloneEnabled(true);
+                    retryButton.setVisibility(View.VISIBLE);
+                    copyButton.setVisibility(View.VISIBLE);
+                    showHome("O gotohp embutido recusou o login"
+                            + (add.timedOut ? " (timeout)" : " (exit " + add.exitCode + ")")
+                            + ". O token é de uso único e expira rápido: tente "
+                            + "enviar de novo já, copie para colar no Termux com "
+                            + "\"bash conta.sh\", ou entre de novo."
+                            + (detail.isEmpty() ? "" : "\n\n" + detail));
+                });
+            }
+        }).start();
+    }
+
+    private String parseActiveAccount(String credsListOutput) {
+        if (credsListOutput == null) return "";
+        for (String line : credsListOutput.split("\n")) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("*")) {
+                String account = trimmed.substring(1).trim();
+                if (!account.isEmpty()) return account.split("\\s+")[0];
+            }
+        }
+        return "";
+    }
+
+    // ---------- standalone: upload de foto de teste ----------
+
+    private void pickTestFile() {
+        if (!requireEmbedded()) return;
+        setStandaloneEnabled(false);
+        statusView.setText("Conferindo a conta standalone…");
+        new Thread(() -> {
+            EmbeddedResult list = runEmbeddedResult(embeddedBinary(),
+                    new String[]{"creds", "list"}, null, 60);
+            String account = parseActiveAccount(list.output);
+            handler.post(() -> {
+                setStandaloneEnabled(true);
+                if (account.isEmpty()) {
+                    statusView.setText("Nenhuma conta conectada no modo standalone. "
+                            + "Toque em \"Entrar com Google (standalone)\" antes "
+                            + "de enviar a foto de teste.");
+                    return;
+                }
+                statusView.setText("Conta standalone: " + account
+                        + ". Escolha a foto de teste.");
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                intent.putExtra(Intent.EXTRA_MIME_TYPES,
+                        new String[]{"image/*", "video/*"});
+                startActivityForResult(intent, PICK_TEST_FILE);
+            });
+        }).start();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != PICK_TEST_FILE) return;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            statusView.setText("Envio de teste cancelado.");
+            return;
+        }
+        uploadTestFile(data.getData());
+    }
+
+    private String displayName(Uri uri) {
+        try (Cursor cursor = getContentResolver().query(
+                uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                String name = cursor.getString(0);
+                if (name != null && !name.isEmpty()) return name;
+            }
+        } catch (Exception ignored) {
+        }
+        return "teste.jpg";
+    }
+
+    private String sanitizeName(String name) {
+        String base = name.replace('\\', '/');
+        base = base.substring(base.lastIndexOf('/') + 1);
+        base = base.replaceAll("[^A-Za-z0-9._-]", "_");
+        while (base.startsWith(".")) base = base.substring(1);
+        if (base.isEmpty()) base = "teste.jpg";
+        if (base.length() > 120) base = base.substring(base.length() - 120);
+        return base;
+    }
+
+    private void uploadTestFile(Uri uri) {
+        setStandaloneEnabled(false);
+        statusView.setText("Copiando o arquivo escolhido…");
+        new Thread(() -> {
+            File local = null;
+            try {
+                String name = sanitizeName(displayName(uri));
+                File dir = new File(getFilesDir(), "teste");
+                if (!dir.exists() && !dir.mkdirs()) throw new Exception("sem pasta de teste");
+                local = new File(dir, name);
+                try (InputStream in = getContentResolver().openInputStream(uri);
+                     FileOutputStream out = new FileOutputStream(local)) {
+                    if (in == null) throw new Exception("não consegui abrir o arquivo");
+                    byte[] buffer = new byte[64 * 1024];
+                    int read;
+                    while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+                }
+                handler.post(() -> statusView.setText(
+                        "Enviando " + name + " pelo gotohp embutido… "
+                        + "pode demorar conforme o tamanho e a rede."));
+                EmbeddedResult result = runEmbeddedResult(embeddedBinary(),
+                        new String[]{"upload", local.getAbsolutePath(),
+                                "--threads", "1", "--no-tui",
+                                "--album", "PhotoHub Standalone"},
+                        null, 600);
+                String summary = summarizeUpload(result);
+                boolean success = summary.startsWith("✅");
+                if (success && local.exists()) local.delete();
+                handler.post(() -> {
+                    setStandaloneEnabled(true);
+                    statusView.setText(summary);
+                });
+            } catch (Exception e) {
+                handler.post(() -> {
+                    setStandaloneEnabled(true);
+                    statusView.setText("Falha no envio de teste: "
+                            + e.getClass().getSimpleName() + " "
+                            + String.valueOf(e.getMessage()));
+                });
+            }
+        }).start();
+    }
+
+    private String summarizeUpload(EmbeddedResult result) {
+        String output = result.output == null ? "" : result.output;
+        int start = output.indexOf('{');
+        int end = output.lastIndexOf('}');
+        if (start >= 0 && end > start) {
+            try {
+                JSONObject json = new JSONObject(output.substring(start, end + 1));
+                JSONArray results = json.optJSONArray("results");
+                JSONObject first = results != null && results.length() > 0
+                        ? results.optJSONObject(0) : null;
+                JSONObject album = json.optJSONObject("album");
+                boolean ok = first != null && first.optBoolean("success", false);
+                boolean skipped = first != null && first.optBoolean("skipped", false);
+                StringBuilder text = new StringBuilder();
+                if (ok || skipped) {
+                    text.append("✅ ").append(skipped
+                            ? "A foto já estava no Google Fotos."
+                            : "Foto de teste enviada pelo modo standalone.");
+                    String mediaKey = first.optString("mediaKey", "");
+                    if (!mediaKey.isEmpty()) text.append("\nmediaKey: ").append(mediaKey);
+                    if (album != null) {
+                        text.append("\nÁlbum: ").append(album.optString("name", ""));
+                        if (album.has("itemsAdded")) {
+                            text.append(" (+").append(album.optInt("itemsAdded")).append(")");
+                        }
+                        String albumError = album.optString("error", "");
+                        if (!albumError.isEmpty()) {
+                            text.append("\nErro no álbum: ").append(albumError);
+                        }
+                    }
+                    text.append("\nConfira no Google Fotos: qualidade original "
+                            + "e \"não consome espaço\". A cópia local foi apagada.");
+                } else {
+                    text.append("❌ O upload de teste falhou (exit ")
+                            .append(result.exitCode).append(").");
+                    if (first != null && !first.optString("error", "").isEmpty()) {
+                        text.append("\n").append(first.optString("error"));
+                    }
+                    text.append("\nA cópia local foi mantida em files/teste/.");
+                }
+                return text.toString();
+            } catch (Exception ignored) {
+                // cai para a saída bruta abaixo
+            }
+        }
+        String detail = output.trim();
+        if (detail.length() > 1500) detail = detail.substring(0, 1500) + "…";
+        return (result.timedOut ? "❌ Timeout no upload de teste (10 min)."
+                : "❌ Upload de teste terminou com exit " + result.exitCode
+                        + " sem JSON reconhecível.")
+                + (detail.isEmpty() ? "" : "\n\n" + detail);
+    }
+
+    // ---------- execução do binário embutido ----------
+
+    private static class EmbeddedResult {
+        final int exitCode;
+        final boolean timedOut;
+        final String output;
+
+        EmbeddedResult(int exitCode, boolean timedOut, String output) {
+            this.exitCode = exitCode;
+            this.timedOut = timedOut;
+            this.output = output;
+        }
+    }
+
+    private String runEmbedded(File binary, String[] args) {
+        StringBuilder out = new StringBuilder();
+        out.append("$ gotohp-cli");
+        for (String arg : args) out.append(' ').append(arg);
+        out.append("\n");
+        EmbeddedResult result = runEmbeddedResult(binary, args, null, 30);
+        out.append(result.output);
+        if (result.timedOut) out.append("[timeout de 30s]\n");
+        else out.append("[exit ").append(result.exitCode).append("]\n");
+        return out.toString();
+    }
+
+    private EmbeddedResult runEmbeddedResult(File binary, String[] args,
+                                             String stdin, long timeoutSeconds) {
+        StringBuilder output = new StringBuilder();
+        try {
+            ProcessBuilder builder = new ProcessBuilder(
+                    prepend(binary.getAbsolutePath(), args));
+            builder.environment().put("HOME", getFilesDir().getAbsolutePath());
+            builder.environment().put("TMPDIR", getCacheDir().getAbsolutePath());
+            builder.redirectErrorStream(true);
+            Process process = builder.start();
+            Thread reader = new Thread(() -> {
+                try (BufferedReader lines = new BufferedReader(new InputStreamReader(
+                        process.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = lines.readLine()) != null) {
+                        synchronized (output) {
+                            if (output.length() < 65536) output.append(line).append("\n");
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            });
+            reader.start();
+            Thread writer = new Thread(() -> {
+                try (OutputStream in = process.getOutputStream()) {
+                    if (stdin != null) in.write(stdin.getBytes(StandardCharsets.UTF_8));
+                } catch (Exception ignored) {
+                }
+            });
+            writer.start();
+            boolean finished = process.waitFor(timeoutSeconds,
+                    java.util.concurrent.TimeUnit.SECONDS);
+            if (!finished) process.destroyForcibly();
+            reader.join(2000);
+            writer.join(2000);
+            synchronized (output) {
+                return new EmbeddedResult(finished ? process.exitValue() : -1,
+                        !finished, output.toString());
+            }
+        } catch (Exception e) {
+            return new EmbeddedResult(-1, false,
+                    "[erro: " + e.getClass().getSimpleName() + " "
+                            + String.valueOf(e.getMessage()) + "]\n");
+        }
+    }
+
+    private static String[] prepend(String first, String[] rest) {
+        String[] all = new String[rest.length + 1];
+        all[0] = first;
+        System.arraycopy(rest, 0, all, 1, rest.length);
+        return all;
     }
 
     // ---------- HTTP local ----------

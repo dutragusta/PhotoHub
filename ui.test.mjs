@@ -13,13 +13,13 @@ test('Cliente retoma após resposta perdida e separa arquivos com metadados igua
  let lose=true
  const ctx=vm.createContext({document:{documentElement:{dataset:{mode:'portal'}},createElement:()=>new Element(),getElementById:id=>ids[id]??=new Element()},location:{hash:'#abc'},sessionStorage:{},localStorage:{setItem:(k,v)=>storage.set(k,v),getItem:k=>storage.get(k),removeItem:k=>storage.delete(k)},Blob,crypto,AbortSignal,setTimeout:f=>f(),fetch:async(url,opts)=>{
  const i=Number(opts.headers['X-Id'])
- if(url==='/info')return Response.json({title:'Viagem',chunk:4})
+ if(url==='/info')return Response.json({title:'Viagem',album:'Viagem',chunk:4})
  if(url==='/start'){files.push('');return Response.json({id:String(files.length-1)})}
  if(url==='/part'){
  parts.push(opts.headers['X-Offset']);files[i]+=await opts.body.text()
  if(lose){lose=false;throw Error('resposta perdida')}
  }
- return Response.json({off:files[i].length})
+ return Response.json({off:files[i].length,state:'confirmado',album:'Viagem',note:'salvo no álbum'})
  }})
  vm.runInContext(fs.readFileSync('app.js','utf8'),ctx)
  ctx.f=Object.assign(new Blob(['12345678']),{name:'foto.jpg',lastModified:1})

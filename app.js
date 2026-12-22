@@ -29,7 +29,7 @@ async function dashboard(url='dashboard',args={}){
  for(const c of d.counts){const box=el('div',c.state);box.append(el('b',c.n));$('stats').append(box)}
  for(const l of d.links){
  const active=l.active&&l.expires*1000>Date.now()
- const r=row('links',l.title,active?l.cap/2**30+' GiB · até '+new Date(l.expires*1000).toLocaleString('pt-BR'):'Encerrado')
+ const r=row('links',l.title,'Álbum: '+(l.album||l.title)+' · '+(active?l.cap/2**30+' GiB · até '+new Date(l.expires*1000).toLocaleString('pt-BR'):'Encerrado'))
  if(active)r.append(button('Copiar link',async()=>{
  const value=d.base+'/#'+l.id
  try{await navigator.clipboard.writeText(value);$('error').textContent='Link copiado'}catch{prompt('Copie o link',value)}
@@ -75,8 +75,24 @@ async function upload(f,chunk){
  }
  bar.value=off
  }
- localStorage.removeItem(cache);bar.value=f.size;status.textContent='Recebido pelo PhotoHub'
+ localStorage.removeItem(cache);bar.value=f.size;status.textContent='Recebido pelo PhotoHub · salvando no Google Fotos…'
+ await confirmSaved(id,status)
  }catch(e){status.textContent=e.message;r.append(button('Tentar novamente',()=>{r.remove();enqueue([f],chunk)}))}
+}
+async function confirmSaved(id,status){
+ const deadline=Date.now()+30*60*1000
+ while(Date.now()<deadline){
+ await sleep(3000)
+ let st
+ try{st=await api('status',{},id)}catch(e){
+  if(e.status===403){status.textContent='O link expirou antes da confirmação — não apague ainda e fale com quem criou o link.';return}
+  continue
+ }
+ if(st.state==='confirmado'){status.textContent=st.note==='já estava no Google Fotos'?'✅ Já estava salvo — pode apagar do celular':'✅ Salvo no álbum '+(st.album||'')+' — pode apagar do celular';return}
+ if(st.state==='cópia'||st.state==='duplicado'){status.textContent='✅ Já estava salvo — pode apagar do celular';return}
+ if(st.state==='falha'||st.state==='revisar'||st.state==='expirado'){status.textContent='⚠️ Ainda não confirmado no Google Fotos — não apague do celular ainda.';return}
+ }
+ status.textContent='Ainda salvando… não apague do celular até confirmar com quem criou o link.'
 }
 function enqueue(files,chunk){for(const f of files)chain=chain.then(()=>upload(f,chunk))}
 if(admin){
@@ -86,7 +102,7 @@ if(admin){
  key=(await api('login',{password:$('pass').value})).key
  sessionStorage.keyPH=key;$('pass').value='';$('error').textContent='';await dashboard()
  }catch(e){error(e)}}
- $('create').onsubmit=e=>{e.preventDefault();dashboard('create',{title:$('title').value,days:+$('days').value,gb:+$('gb').value}).then(()=>$('create').reset()).catch(error)}
+ $('create').onsubmit=e=>{e.preventDefault();dashboard('create',{title:$('title').value,album:$('albumName').value,days:+$('days').value,gb:+$('gb').value}).then(()=>$('create').reset()).catch(error)}
  $('logout').onclick=async()=>{await api('logout');sessionStorage.removeItem('keyPH');location.reload()}
  $('prev').onclick=()=>{page--;dashboard().catch(error)}
  $('next').onclick=()=>{page++;dashboard().catch(error)}
@@ -94,8 +110,8 @@ if(admin){
  setInterval(()=>{if(key&&!document.hidden)dashboard().catch(error)},10000)
 }else{
  $('mode').textContent='Envio de arquivos'
- api('info').then(({title,chunk})=>{
- $('portal').hidden=false;$('event').textContent=title
+ api('info').then(({title,album,chunk})=>{
+ $('portal').hidden=false;$('event').textContent=title;$('album').textContent='As fotos vão para o álbum “'+(album||title)+'” no Google Fotos.'
  $('files').onchange=e=>{enqueue(e.target.files,chunk);e.target.value=''}
  $('drop').ondragover=e=>e.preventDefault()
  $('drop').ondrop=e=>{e.preventDefault();enqueue(e.dataTransfer.files,chunk)}

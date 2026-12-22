@@ -7,6 +7,9 @@
 #   bash build-apk.sh
 # Sem KEYSTORE, gera uma chave de debug descartável (não serve para atualizar
 # um app já instalado com outra assinatura).
+# GOTOHHP_BIN=/caminho/gotohp-cli (opcional): copia o binário Android arm64
+# para jniLibs/arm64-v8a/libgotohp.so e o empacota no APK (protótipo standalone).
+# Sem ele, um libgotohp.so já presente em jniLibs/ também é empacotado.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -15,6 +18,11 @@ cd "$(dirname "$0")"
 BT="$ANDROID_SDK_ROOT/build-tools/34.0.0"
 export PATH="$JAVA_HOME/bin:$PATH"
 ANDROID_JAR="$ANDROID_SDK_ROOT/platforms/android-34/android.jar"
+if [[ -n "${GOTOHHP_BIN:-}" ]]; then
+  mkdir -p jniLibs/arm64-v8a
+  cp "$GOTOHHP_BIN" jniLibs/arm64-v8a/libgotohp.so
+  chmod +x jniLibs/arm64-v8a/libgotohp.so
+fi
 OUT=build
 rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/dex"
@@ -29,8 +37,16 @@ mkdir -p "$OUT/classes" "$OUT/dex"
 "$BT/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" \
   $(find "$OUT/classes" -name '*.class')
 (cd "$OUT/dex" && zip -q ../unsigned.apk classes.dex)
+# Biblioteca nativa (gotohp embutido) sem compressão, para o Android extrair
+# para nativeLibraryDir e o app conseguir executá-la.
+if [[ -f jniLibs/arm64-v8a/libgotohp.so ]]; then
+  mkdir -p "$OUT/lib/arm64-v8a"
+  cp jniLibs/arm64-v8a/libgotohp.so "$OUT/lib/arm64-v8a/libgotohp.so"
+  (cd "$OUT" && zip -q -0 ../"$OUT/unsigned.apk" lib/arm64-v8a/libgotohp.so)
+  echo "gotohp embutido: $(du -h jniLibs/arm64-v8a/libgotohp.so | cut -f1)"
+fi
 
-"$BT/zipalign" -f 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
+"$BT/zipalign" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 
 if [[ -z "${KEYSTORE:-}" ]]; then
   KEYSTORE="$OUT/debug.keystore"
