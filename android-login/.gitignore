@@ -2,3 +2,4 @@ jniLibs/
 build/
 *.apk
 *.idsig
+libs/

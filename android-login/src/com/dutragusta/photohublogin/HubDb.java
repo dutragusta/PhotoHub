@@ -26,7 +26,7 @@ final class HubDb extends SQLiteOpenHelper {
     }
 
     static final class Job {
-        String id, link, name, state, digest, note, mediakey;
+        String id, link, name, state, digest, note, mediakey, deviceId, deviceName;
         long size, off, updated, due;
         int tries;
     }
@@ -55,6 +55,8 @@ final class HubDb extends SQLiteOpenHelper {
         db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS dedup ON jobs(digest) "
                 + "WHERE digest IS NOT NULL");
         db.execSQL("CREATE INDEX IF NOT EXISTS queue ON jobs(state,due)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,"
+                + "name TEXT,nickname TEXT DEFAULT '',updated INTEGER)");
     }
 
     @Override
@@ -72,6 +74,8 @@ final class HubDb extends SQLiteOpenHelper {
         // Migrações equivalentes às do server.mjs, por segurança.
         addColumnIfMissing(db, "links", "album");
         addColumnIfMissing(db, "jobs", "mediakey");
+        addColumnIfMissing(db, "jobs", "device_id");
+        addColumnIfMissing(db, "jobs", "device_name");
         db.execSQL("UPDATE links SET album=title WHERE album IS NULL OR album=''");
     }
 
@@ -159,6 +163,59 @@ final class HubDb extends SQLiteOpenHelper {
         getWritableDatabase().update("links", values, "id=?", new String[]{id});
     }
 
+    /**
+     * Reativa um link encerrado: se ainda tinha prazo, volta pelo restante;
+     * se já expirou, ganha +7 dias a partir de agora.
+     */
+    synchronized void reactivateLink(String id) {
+        Link link = getLink(id);
+        if (link == null) return;
+        ContentValues values = new ContentValues();
+        values.put("active", 1);
+        values.put("expires", link.expires > now() ? link.expires : now() + 7 * 86400L);
+        getWritableDatabase().update("links", values, "id=?", new String[]{id});
+    }
+
+    /** Exclui o link definitivamente; jobs já recebidos são preservados. */
+    synchronized void deleteLink(String id) {
+        getWritableDatabase().delete("links", "id=?", new String[]{id});
+    }
+
+    // ---------- dispositivos ----------
+
+    /** Registra/atualiza o rótulo fixo do dispositivo, preservando o apelido. */
+    synchronized void upsertDevice(String id, String name) {
+        if (id == null) return;
+        getWritableDatabase().execSQL(
+                "INSERT INTO devices(id,name,nickname,updated) VALUES(?,?,'',?) "
+                        + "ON CONFLICT(id) DO UPDATE SET name=excluded.name,"
+                        + "updated=excluded.updated",
+                new Object[]{id, name, now()});
+    }
+
+    /** Apelidos por device_id (só os preenchidos). */
+    synchronized java.util.Map<String, String> deviceNicknames() {
+        java.util.Map<String, String> map = new java.util.HashMap<>();
+        try (Cursor c = getReadableDatabase().query("devices",
+                new String[]{"id", "nickname"}, null, null, null, null, null)) {
+            while (c.moveToNext()) {
+                String nickname = c.getString(1);
+                if (nickname != null && !nickname.isEmpty()) {
+                    map.put(c.getString(0), nickname);
+                }
+            }
+        }
+        return map;
+    }
+
+    synchronized void setDeviceNickname(String id, String nickname) {
+        getWritableDatabase().execSQL(
+                "INSERT INTO devices(id,name,nickname,updated) VALUES(?,?,?,?) "
+                        + "ON CONFLICT(id) DO UPDATE SET nickname=excluded.nickname,"
+                        + "updated=excluded.updated",
+                new Object[]{id, "Dispositivo desconhecido", nickname, now()});
+    }
+
     // ---------- jobs ----------
 
     private Job readJob(Cursor c) {
@@ -175,6 +232,13 @@ final class HubDb extends SQLiteOpenHelper {
         job.due = c.getLong(c.getColumnIndexOrThrow("due"));
         job.note = c.getString(c.getColumnIndexOrThrow("note"));
         job.mediakey = c.getString(c.getColumnIndexOrThrow("mediakey"));
+        int deviceIdCol = c.getColumnIndex("device_id");
+        int deviceNameCol = c.getColumnIndex("device_name");
+        job.deviceId = deviceIdCol >= 0 ? c.getString(deviceIdCol) : null;
+        job.deviceName = deviceNameCol >= 0 ? c.getString(deviceNameCol) : null;
+        if (job.deviceName == null || job.deviceName.isEmpty()) {
+            job.deviceName = "Dispositivo desconhecido";
+        }
         if (job.note == null) job.note = "";
         return job;
     }
@@ -207,13 +271,16 @@ final class HubDb extends SQLiteOpenHelper {
         return jobs;
     }
 
-    synchronized void insertJob(String id, String linkId, String name, long size) {
+    synchronized void insertJob(String id, String linkId, String name, long size,
+                                String deviceId, String deviceName) {
         ContentValues values = new ContentValues();
         values.put("id", id);
         values.put("link", linkId);
         values.put("name", name);
         values.put("size", size);
         values.put("updated", now());
+        values.put("device_id", deviceId);
+        values.put("device_name", deviceName);
         getWritableDatabase().insertOrThrow("jobs", null, values);
     }
 

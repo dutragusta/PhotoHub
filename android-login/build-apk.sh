@@ -12,6 +12,8 @@
 # CLOUDFLARED_BIN idem para libcloudflared.so (túnel público).
 # Sem eles, binários já presentes em jniLibs/ também são empacotados
 # (gere com build-gotohp.sh e build-cloudflared.sh).
+# ZXing core (QR code do link, Apache-2.0): jar baixado e conferido por
+# build-zxing.sh (não versionado); entra no classpath e no dex.
 # Os assets do portal (index.html/app.js/style.css da raiz do repo, com
 # MODE_HERE=portal) são copiados para assets/portal/ neste build.
 set -euo pipefail
@@ -32,6 +34,7 @@ if [[ -n "${CLOUDFLARED_BIN:-}" ]]; then
   cp "$CLOUDFLARED_BIN" jniLibs/arm64-v8a/libcloudflared.so
   chmod +x jniLibs/arm64-v8a/libcloudflared.so
 fi
+bash build-zxing.sh
 OUT=build
 rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/assets/portal"
@@ -47,10 +50,11 @@ cp ../style.css "$OUT/assets/portal/style.css"
   -A "$OUT/assets" \
   --min-sdk-version 26 --target-sdk-version 34
 
-"$JAVA_HOME/bin/javac" -encoding UTF-8 -source 8 -target 8 -classpath "$ANDROID_JAR" \
+"$JAVA_HOME/bin/javac" -encoding UTF-8 -source 8 -target 8 \
+  -classpath "$ANDROID_JAR:libs/core.jar" \
   -d "$OUT/classes" $(find src -name '*.java')
 "$BT/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" \
-  $(find "$OUT/classes" -name '*.class')
+  $(find "$OUT/classes" -name '*.class') libs/core.jar
 (cd "$OUT/dex" && zip -q ../unsigned.apk classes.dex)
 # Bibliotecas nativas (gotohp e cloudflared embutidos) sem compressão, para
 # o Android extrair para nativeLibraryDir e o app conseguir executá-las.

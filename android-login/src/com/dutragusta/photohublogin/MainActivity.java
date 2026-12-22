@@ -11,6 +11,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
@@ -30,7 +31,9 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -49,7 +52,17 @@ import java.net.NetworkInterface;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.EncodeHintType;
+import com.google.zxing.common.BitMatrix;
+import com.google.zxing.qrcode.QRCodeWriter;
+
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Date;
 import java.util.Locale;
 
@@ -98,6 +111,9 @@ public class MainActivity extends Activity {
     private EditText linkDaysField;
     private EditText linkGbField;
     private LinearLayout linksLayout;
+    private Button closedToggleButton;
+    private LinearLayout closedLinksLayout;
+    private boolean showClosedLinks;
     private LinearLayout jobsLayout;
     private final Runnable panelRefresh = new Runnable() {
         @Override
@@ -332,6 +348,18 @@ public class MainActivity extends Activity {
         linksLayout.setOrientation(LinearLayout.VERTICAL);
         column.addView(linksLayout);
 
+        closedToggleButton = new Button(this);
+        closedToggleButton.setText("Links encerrados");
+        closedToggleButton.setOnClickListener(v -> {
+            showClosedLinks = !showClosedLinks;
+            refreshPanel();
+        });
+        column.addView(closedToggleButton);
+        closedLinksLayout = new LinearLayout(this);
+        closedLinksLayout.setOrientation(LinearLayout.VERTICAL);
+        closedLinksLayout.setVisibility(View.GONE);
+        column.addView(closedLinksLayout);
+
         column.addView(text("Recebimentos recentes", 16, true));
         jobsLayout = new LinearLayout(this);
         jobsLayout.setOrientation(LinearLayout.VERTICAL);
@@ -459,6 +487,61 @@ public class MainActivity extends Activity {
                                         + "mandar para qualquer pessoa."
                                 : ""));
         refreshPanel();
+        showQrCode(link);
+    }
+
+    /** QR code grande do link completo (base atual + fragmento com token). */
+    private void showQrCode(HubDb.Link link) {
+        String url = linkUrl(link);
+        Bitmap bitmap;
+        try {
+            Map<EncodeHintType, Object> hints = new EnumMap<>(EncodeHintType.class);
+            hints.put(EncodeHintType.CHARACTER_SET, "UTF-8");
+            hints.put(EncodeHintType.MARGIN, 2);
+            BitMatrix matrix = new QRCodeWriter()
+                    .encode(url, BarcodeFormat.QR_CODE, 720, 720, hints);
+            bitmap = Bitmap.createBitmap(720, 720, Bitmap.Config.ARGB_8888);
+            for (int y = 0; y < 720; y++) {
+                for (int x = 0; x < 720; x++) {
+                    bitmap.setPixel(x, y, matrix.get(x, y) ? Color.BLACK : Color.WHITE);
+                }
+            }
+        } catch (Exception e) {
+            statusView.setText("Não consegui gerar o QR code deste link.");
+            return;
+        }
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(8), dp(20), dp(8));
+        ImageView image = new ImageView(this);
+        image.setImageBitmap(bitmap);
+        image.setAdjustViewBounds(true);
+        content.addView(image);
+        content.addView(text(link.title + " · álbum: " + link.album
+                + "\nAponte a câmera para enviar fotos.\n" + url, 14, false));
+        new AlertDialog.Builder(this)
+                .setTitle("QR code do link")
+                .setView(content)
+                .setNegativeButton("Fechar", null)
+                .setNeutralButton("Copiar link", (dialog, which) -> {
+                    copyText(url);
+                    statusView.setText("Link copiado:\n" + url);
+                })
+                .setPositiveButton("Compartilhar", (dialog, which) -> {
+                    Intent intent = new Intent(Intent.ACTION_SEND);
+                    intent.setType("text/plain");
+                    intent.putExtra(Intent.EXTRA_TEXT,
+                            "Envie suas fotos para \"" + link.title + "\": " + url);
+                    startActivity(Intent.createChooser(intent, "Compartilhar link"));
+                })
+                .show();
+    }
+
+    private String formatBytes(long bytes) {
+        if (bytes >= HubEngine.GIB) {
+            return String.format(Locale.US, "%.2f GiB", bytes / (double) HubEngine.GIB);
+        }
+        return String.format(Locale.US, "%.2f MiB", bytes / 1048576.0);
     }
 
     private String baseUrl() {
@@ -549,16 +632,21 @@ public class MainActivity extends Activity {
 
         HubDb db = HubDb.get(this);
         linksLayout.removeAllViews();
+        closedLinksLayout.removeAllViews();
         SimpleDateFormat format = new SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.US);
+        int closedCount = 0;
         for (HubDb.Link link : db.listLinks()) {
             boolean active = link.active == 1 && link.expires > HubDb.now();
-            linksLayout.addView(text(link.title + " · álbum: " + link.album + "\n"
-                    + (active ? link.cap / HubEngine.GIB + " GiB · até "
-                            + format.format(new Date(link.expires * 1000))
-                            : "Encerrado"), 15, false));
+            long[] usage = db.linkUsage(link.id);
+            String detail = link.title + " · álbum: " + link.album + "\n"
+                    + usage[0] + " arquivo(s) · " + formatBytes(usage[1])
+                    + " de " + link.cap / HubEngine.GIB + " GiB · "
+                    + (active ? "até " + format.format(new Date(link.expires * 1000))
+                            : "Encerrado");
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
             if (active) {
-                LinearLayout row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
+                linksLayout.addView(text(detail, 15, false));
                 Button copy = new Button(this);
                 copy.setText("Copiar link");
                 copy.setOnClickListener(v -> {
@@ -566,6 +654,10 @@ public class MainActivity extends Activity {
                     statusView.setText("Link copiado:\n" + linkUrl(link));
                 });
                 row.addView(copy);
+                Button qr = new Button(this);
+                qr.setText("QR code");
+                qr.setOnClickListener(v -> showQrCode(link));
+                row.addView(qr);
                 Button share = new Button(this);
                 share.setText("Compartilhar");
                 share.setOnClickListener(v -> {
@@ -579,56 +671,177 @@ public class MainActivity extends Activity {
                 row.addView(share);
                 Button revoke = new Button(this);
                 revoke.setText("Revogar");
-                revoke.setOnClickListener(v -> {
-                    db.revokeLink(link.id);
-                    refreshPanel();
-                });
+                revoke.setOnClickListener(v -> new AlertDialog.Builder(this)
+                        .setTitle("Revogar link?")
+                        .setMessage("Os envios param na hora e o link vai para "
+                                + "\"Links encerrados\", onde dá para reativar "
+                                + "ou excluir.")
+                        .setNegativeButton("Cancelar", null)
+                        .setPositiveButton("Revogar", (dialog, which) -> {
+                            db.revokeLink(link.id);
+                            refreshPanel();
+                        })
+                        .show());
                 row.addView(revoke);
                 linksLayout.addView(row);
+            } else {
+                closedCount++;
+                closedLinksLayout.addView(text(detail, 15, false));
+                Button reactivate = new Button(this);
+                reactivate.setText("Reativar");
+                reactivate.setOnClickListener(v -> {
+                    db.reactivateLink(link.id);
+                    statusView.setText("Link reativado: " + link.title
+                            + (link.expires > HubDb.now()
+                                    ? " (vale pelo prazo restante)."
+                                    : " (ganhou +7 dias)."));
+                    refreshPanel();
+                });
+                row.addView(reactivate);
+                Button delete = new Button(this);
+                delete.setText("Excluir");
+                delete.setOnClickListener(v -> new AlertDialog.Builder(this)
+                        .setTitle("Excluir link definitivamente?")
+                        .setMessage("O link \"" + link.title + "\" some de vez "
+                                + "e não dá para reativar. Os arquivos já "
+                                + "recebidos não são apagados.")
+                        .setNegativeButton("Cancelar", null)
+                        .setPositiveButton("Excluir", (dialog, which) -> {
+                            db.deleteLink(link.id);
+                            refreshPanel();
+                        })
+                        .show());
+                row.addView(delete);
+                closedLinksLayout.addView(row);
             }
         }
         if (linksLayout.getChildCount() == 0) {
-            linksLayout.addView(text("Nenhum link criado ainda.", 15, false));
+            linksLayout.addView(text("Nenhum link ativo. Crie um acima.", 15, false));
+        }
+        closedToggleButton.setText("Links encerrados (" + closedCount + ") "
+                + (showClosedLinks ? "▲" : "▼"));
+        closedLinksLayout.setVisibility(showClosedLinks ? View.VISIBLE : View.GONE);
+        if (closedCount == 0) {
+            closedLinksLayout.addView(text("Nenhum link encerrado.", 15, false));
         }
 
+        // Recebimentos agrupados por dispositivo: nome fixo derivado do
+        // navegador + apelido editável ao lado (o nome fixo não muda).
         jobsLayout.removeAllViews();
+        Map<String, String> nicknames = db.deviceNicknames();
+        Map<String, List<HubDb.Job>> groups = new LinkedHashMap<>();
+        Map<String, String> groupNames = new LinkedHashMap<>();
         for (HubDb.Job job : db.listJobs(50)) {
-            HubDb.Link link = db.getLink(job.link);
-            String note = "limpo".equals(job.note) ? "" : job.note;
-            jobsLayout.addView(text(job.name + "\n"
-                    + (link != null ? link.title + " · " : "")
-                    + String.format(Locale.US, "%.2f MiB", job.size / 1048576.0)
-                    + " · " + job.state + " · tentativas " + job.tries
-                    + (note.isEmpty() ? "" : " · " + note), 15, false));
-            if ("revisar".equals(job.state) || "falha".equals(job.state)) {
-                LinearLayout row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                if ("revisar".equals(job.state)) {
-                    Button confirm = new Button(this);
-                    confirm.setText("Confirmar backup");
-                    confirm.setOnClickListener(v -> {
+            String groupId = job.deviceId != null ? job.deviceId : "desconhecido";
+            if (!groups.containsKey(groupId)) {
+                groups.put(groupId, new ArrayList<>());
+                groupNames.put(groupId, job.deviceName);
+            }
+            groups.get(groupId).add(job);
+        }
+        for (Map.Entry<String, List<HubDb.Job>> entry : groups.entrySet()) {
+            String groupId = entry.getKey();
+            String fixedName = groupNames.get(groupId);
+            String nickname = nicknames.get(groupId);
+            LinearLayout head = new LinearLayout(this);
+            head.setOrientation(LinearLayout.HORIZONTAL);
+            TextView label = text((nickname != null ? nickname + " · " : "")
+                    + fixedName + "  (" + entry.getValue().size() + ")", 16, true);
+            label.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            head.addView(label);
+            if (!"desconhecido".equals(groupId)) {
+                Button edit = new Button(this);
+                edit.setText("Apelido");
+                edit.setOnClickListener(v -> {
+                    EditText input = new EditText(this);
+                    input.setHint("Ex.: Celular da mãe");
+                    input.setText(nickname != null ? nickname : "");
+                    input.setSingleLine(true);
+                    new AlertDialog.Builder(this)
+                            .setTitle("Apelido do dispositivo")
+                            .setMessage("Nome fixo: " + fixedName
+                                    + "\nO apelido aparece ao lado dele.")
+                            .setView(input)
+                            .setNegativeButton("Cancelar", null)
+                            .setPositiveButton("Salvar", (dialog, which) -> {
+                                String value = input.getText().toString().trim();
+                                if (value.length() > 60) value = value.substring(0, 60);
+                                db.setDeviceNickname(groupId, value);
+                                refreshPanel();
+                            })
+                            .show();
+                });
+                head.addView(edit);
+            }
+            jobsLayout.addView(head);
+            for (HubDb.Job job : entry.getValue()) {
+                HubDb.Link link = db.getLink(job.link);
+                String note = "limpo".equals(job.note) ? "" : job.note;
+                int percent = job.size > 0
+                        ? (int) Math.min(100, job.off * 100 / job.size) : 100;
+                String progressText;
+                if ("recebendo".equals(job.state)) {
+                    progressText = percent + "% recebido ("
+                            + formatBytes(job.off) + " de " + formatBytes(job.size) + ")";
+                } else if ("fila".equals(job.state)) {
+                    progressText = "100% recebido · na fila para o Google Fotos";
+                } else if ("enviando".equals(job.state)) {
+                    progressText = "100% recebido · salvando no Google Fotos…";
+                } else if ("confirmado".equals(job.state)) {
+                    progressText = "100% · salvo no álbum";
+                } else {
+                    progressText = percent + "% · " + job.state;
+                }
+                jobsLayout.addView(text(job.name + "\n"
+                        + (link != null ? link.title + " · " : "")
+                        + formatBytes(job.size) + " · " + job.state
+                        + " · tentativas " + job.tries
+                        + (note.isEmpty() ? "" : " · " + note)
+                        + "\n" + progressText, 15, false));
+                ProgressBar bar = new ProgressBar(this, null,
+                        android.R.attr.progressBarStyleHorizontal);
+                bar.setMax(100);
+                if ("enviando".equals(job.state)) {
+                    bar.setIndeterminate(true);
+                } else if ("recebendo".equals(job.state)) {
+                    bar.setProgress(percent);
+                } else {
+                    bar.setProgress(100);
+                }
+                bar.setLayoutParams(new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(10)));
+                jobsLayout.addView(bar);
+                if ("revisar".equals(job.state) || "falha".equals(job.state)) {
+                    LinearLayout row = new LinearLayout(this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    if ("revisar".equals(job.state)) {
+                        Button confirm = new Button(this);
+                        confirm.setText("Confirmar backup");
+                        confirm.setOnClickListener(v -> {
+                            ContentValues values = new ContentValues();
+                            values.put("state", "confirmado");
+                            values.put("note", "");
+                            db.updateJob(job.id, values);
+                            HubEngine.get(this).clean();
+                            refreshPanel();
+                        });
+                        row.addView(confirm);
+                    }
+                    Button retry = new Button(this);
+                    retry.setText("Reenviar");
+                    retry.setOnClickListener(v -> {
                         ContentValues values = new ContentValues();
-                        values.put("state", "confirmado");
+                        values.put("state", "fila");
+                        values.put("tries", 0);
+                        values.put("due", 0);
                         values.put("note", "");
                         db.updateJob(job.id, values);
-                        HubEngine.get(this).clean();
                         refreshPanel();
                     });
-                    row.addView(confirm);
+                    row.addView(retry);
+                    jobsLayout.addView(row);
                 }
-                Button retry = new Button(this);
-                retry.setText("Reenviar");
-                retry.setOnClickListener(v -> {
-                    ContentValues values = new ContentValues();
-                    values.put("state", "fila");
-                    values.put("tries", 0);
-                    values.put("due", 0);
-                    values.put("note", "");
-                    db.updateJob(job.id, values);
-                    refreshPanel();
-                });
-                row.addView(retry);
-                jobsLayout.addView(row);
             }
         }
         if (jobsLayout.getChildCount() == 0) {

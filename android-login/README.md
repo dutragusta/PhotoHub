@@ -165,7 +165,7 @@ fase 2 (login standalone → foto de teste → conferir o álbum **PhotoHub
 Standalone** no Google Fotos). O token do teste anterior já foi consumido/
 expirou; é só entrar de novo.
 
-### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.2`, versionCode 7)
+### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.2`, versionCode 7; melhorias na `2.1`, versionCode 8)
 
 Confirmado no Moto G9 Play com o `1.3-proto`: login standalone e foto de
 teste fecharam o ciclo — álbum **PhotoHub Standalone** criado, qualidade
@@ -228,11 +228,12 @@ dentro do app, sem Termux:
   a rede permitir saída TCP/853); o cgo conserta a resolução dos hosts
   seguintes via DNS do sistema.
 
-Compilar a 2.0.2:
+Compilar a 2.1:
 
 ```bash
 bash build-gotohp.sh       # libgotohp.so (cgo+NDK)
 bash build-cloudflared.sh  # libcloudflared.so (fonte oficial, cgo+NDK)
+bash build-zxing.sh        # ZXing core 3.5.3 (QR code, Apache-2.0, SHA-256 conferido; jar não versionado)
 bash build-apk.sh          # assets do portal + os dois binários, sem compressão
 ```
 
@@ -242,7 +243,7 @@ teste continuam funcionando como antes.
 
 Roteiro de teste no aparelho:
 
-1. Instale o APK 2.0.2 por cima do atual (mesma assinatura) e abra o app.
+1. Instale o APK 2.1 por cima do atual (mesma assinatura) e abra o app.
    A conta standalone já conectada continua valendo.
 2. Toque em **Ligar servidor** e aceite a permissão de notificações. Deve
    aparecer a notificação fixa "PhotoHub rodando".
@@ -261,6 +262,46 @@ Roteiro de teste no aparelho:
 7. Teste também: apagar a tela durante um envio, revogar o link e tentar
    abrir de novo, e reiniciar o aparelho com o servidor ligado (ele deve
    voltar sozinho; o túnel, não — a URL muda ao religar).
+
+Melhorias da 2.1:
+
+- **Barra de progresso** abaixo de cada arquivo em Recebimentos recentes,
+  com % e bytes (recebendo), 100% recebido na fila, indeterminada animada
+  enquanto salva no Google Fotos e cheia quando confirmado.
+- **Links encerrados**: revogado/expirado sai da lista principal e vai para
+  a seção recolhida **Links encerrados (n)**, com **Reativar** (pelo prazo
+  restante; se já expirou, +7 dias) e **Excluir** definitivo com confirmação
+  (jobs já recebidos são preservados). A lista mostra arquivos recebidos e
+  uso da cota (`usado de total`) por link.
+- **QR code do link**: ao criar, o app abre o QR grande (URL exata com o
+  fragmento `#token`, base atual túnel ou IP local) com título/álbum e
+  botões Copiar/Compartilhar; cada link ativo tem botão **QR code** para
+  rever. Geração com ZXing core 3.5.3 (Apache-2.0), baixado do Maven
+  Central por `build-zxing.sh` com versão fixa e SHA-256 conferido; o jar
+  fica em `libs/` (gitignored) e entra no dex no build.
+- **Dispositivos**: o portal gera um ID persistente por navegador
+  (`localStorage`) e envia no `/start` um rótulo fixo derivado do UA
+  (ex.: "iPhone · Safari", "Android <modelo> · Chrome" quando o UA expõe o
+  modelo). Servidor Java e Node guardam `device_id`/`device_name` no job
+  (migração segura) e uma tabela `devices` com apelido. O painel agrupa os
+  recebimentos por dispositivo: nome fixo (não editável) + **Apelido**
+  editável ao lado, persistido. Jobs antigos sem dispositivo caem em
+  "Dispositivo desconhecido". Limitação: o nome real do aparelho (ex.:
+  "iPhone do Gu") não é acessível pelo navegador.
+- **Portal persiste após atualizar**: os envios (id, nome, tamanho) ficam no
+  `localStorage` por link (limpeza após 30 dias); ao carregar, os cards são
+  recriados e o `/status` é reconsultado até o estado final, com as mesmas
+  mensagens. Envio interrompido mostra "selecione o mesmo arquivo para
+  retomar, ou cancele".
+- **Cancelar upload**: botão **Cancelar** em cada card do portal durante
+  recebimento/fila; aborta o envio local e chama `POST /cancel` (autenticado
+  pelo link + id), que apaga job e arquivo parcial se ainda não foi enviado
+  ao Google. Se já está enviando/confirmado, responde 409 e o card mostra
+  que não dá mais. Replicado no servidor Node.
+- **Galeria no Android**: dois botões no portal — **Selecionar da galeria**
+  (`accept="image/*,video/*"`, abre a galeria) e **Selecionar arquivos**
+  (extensões completas incl. RAW/HEIC/DNG). Validação de formato/magic
+  bytes continua no cliente e no servidor.
 
 Limitações conhecidas: só arm64; o aparelho precisa ficar ligado, na tomada
 e com internet (ele é o servidor); a URL do quick tunnel é temporária e

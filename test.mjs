@@ -129,6 +129,37 @@ test('PhotoHub HTTP + SQLite',async t=>{
  const pair=calls.find(c=>c.includes('--pair-live-photos'))
  assert.ok(pair&&pair.some(x=>x.endsWith('/IMG_1.heic'))&&pair.some(x=>x.endsWith('/IMG_1.mov')),'par no mesmo upload')
  })
+ await t.test('dispositivo, cancelamento e reativação',async()=>{
+ const b=Buffer.alloc(64,21);b.set([255,216,255])
+ id=(await call('start',{name:'cancelar.jpg',size:buf.length,deviceId:'dev-teste-123',deviceName:'iPhone · Safari'})).id
+ await call('part',buf.subarray(0,2**21))
+ let dash=await call('@dashboard')
+ let j=dash.jobs.find(x=>x.id===id)
+ assert.equal(j.device_id,'dev-teste-123');assert.equal(j.device_name,'iPhone · Safari')
+ assert.equal(j.off,2**21)
+ const cancelled=await call('cancel');assert.equal(cancelled.cancelled,true)
+ assert.ok(!fs.existsSync(root+'/'+id),'parcial apagado no cancelamento')
+ dash=await call('@dashboard');assert.ok(!dash.jobs.some(x=>x.id===id))
+ await call('cancel',{},404)
+ // Confirmado não cancela mais.
+ const done=await sendFile('confirmado.jpg',b);id=done.id
+ await call('cancel',{},409)
+ // Apelido do dispositivo persiste sem trocar o nome fixo.
+ dash=await call('@device-nickname',{id:'dev-teste-123',nickname:'Meu iPhone'})
+ assert.equal(dash.devices.find(x=>x.id==='dev-teste-123').nickname,'Meu iPhone')
+ assert.equal(dash.devices.find(x=>x.id==='dev-teste-123').name,'iPhone · Safari')
+ // Revogar -> reativar pelo prazo restante; excluir não apaga jobs.
+ const created=await call('@create',{title:'Temp',days:2,gb:1})
+ const temp=created.links[0].id
+ await call('@revoke',{id:temp})
+ dash=await call('@reactivate',{id:temp})
+ assert.equal(dash.links.find(x=>x.id===temp).active,1)
+ assert.ok(dash.links.find(x=>x.id===temp).expires>Date.now()/1000+86400)
+ await call('@delete-link',{id:temp})
+ dash=await call('@dashboard')
+ assert.ok(!dash.links.some(x=>x.id===temp))
+ assert.ok(dash.jobs.some(x=>x.name==='confirmado.jpg'))
+ })
  await t.test('deduplicação e revogação',async()=>{
  id=(await call('start',meta)).id
  await call('part',buf.subarray(0,2**21));await call('part',buf.subarray(2**21),200,2**21)

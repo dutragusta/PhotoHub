@@ -2,7 +2,7 @@
 
 Portal de recebimento privado por convite. O Node.js roda no Termux e usa SQLite integrado. O adaptador chama o gotohp-cli em Debian ARM64 via PRoot, que executa programas Linux no Android sem root. O pacote contém o código do PhotoHub. O CLI é um projeto independente baixado e compilado no aparelho.
 
-## Modo standalone: tudo no APK, sem Termux (2.0.2)
+## Modo standalone: tudo no APK, sem Termux (2.1)
 
 A partir da versão 2.0, o app Android (`android-login/`) também roda o
 PhotoHub inteiro sozinho, sem Termux/proot/Debian: portal de convidados,
@@ -13,7 +13,7 @@ são separados.
 
 Uso rápido:
 
-1. Instale o APK 2.0.2 no aparelho servidor (ex.: Moto G9 Play), abra o app e
+1. Instale o APK 2.1 no aparelho servidor (ex.: Moto G9 Play), abra o app e
    toque em **Entrar com Google (standalone)** para conectar a conta dedicada.
 2. Toque em **Ligar servidor** (notificação fixa "PhotoHub rodando"; o
    aparelho precisa ficar ligado, na tomada e com internet) e aceite a
@@ -26,18 +26,32 @@ Uso rápido:
    muda a cada vez que o túnel religa). Sem túnel, os links só abrem na mesma
    rede Wi-Fi, pelo IP local do aparelho.
 4. Em **Novo link de envio**, informe título, álbum (vazio = título), dias e
-   GiB, e toque em **Criar link** — ele já sai copiado. Compartilhe com a
-   pessoa (botões **Copiar link**/**Compartilhar** na lista de links).
-5. A pessoa abre o link no navegador, sobe fotos e vídeos e aguarda o
-   "✅ Salvo no álbum — pode apagar do celular" (confirmação automática só
-   com prova no JSON do gotohp, igual ao modo Termux). Acompanhe os
-   recebimentos e revogue links no painel do app. O envio funciona tanto
-   pelo túnel HTTPS quanto pelo link HTTP da rede local. O botão **Limpar
-   recebimentos** apaga registros/arquivos de envios parados, com falha, em
-   revisão e confirmados, preservando fila e envio em andamento.
+   GiB, e toque em **Criar link** — ele já sai copiado e o app mostra o
+   **QR code** grande do link para a pessoa apontar a câmera. Compartilhe
+   também pelos botões **Copiar link**/**QR code**/**Compartilhar** na lista
+   de links (que mostra arquivos recebidos e uso da cota de cada link).
+   Link revogado ou expirado sai da lista principal e vai para **Links
+   encerrados** (seção recolhida), com **Reativar** (pelo prazo restante, ou
+   +7 dias se já expirou) e **Excluir** definitivo (não apaga os arquivos já
+   recebidos).
+5. A pessoa abre o link no navegador e escolhe **Selecionar da galeria**
+   (fotos/vídeos, abre a galeria no Android e no iPhone) ou **Selecionar
+   arquivos** (inclui RAW/HEIC/DNG e formatos menos comuns). Cada envio tem
+   botão **Cancelar** enquanto ainda não foi salvo no Google Fotos, e os
+   cards **continuam na página após atualizar** (o portal guarda os envios
+   no navegador e reconsulta o status). Ela aguarda o "✅ Salvo no álbum —
+   pode apagar do celular" (confirmação automática só com prova no JSON do
+   gotohp, igual ao modo Termux). No painel do app, os recebimentos são
+   **agrupados por dispositivo** — nome fixo derivado do navegador (ex.:
+   "iPhone · Safari", "Android · Chrome"; o nome real do aparelho não é
+   acessível pela web) com **apelido editável** ao lado — e cada arquivo tem
+   **barra de progresso** com %. O envio funciona tanto pelo túnel HTTPS
+   quanto pelo link HTTP da rede local. O botão **Limpar recebimentos**
+   apaga registros/arquivos de envios parados, com falha, em revisão e
+   confirmados, preservando fila e envio em andamento.
 
 Detalhes de implementação, compilação (`build-gotohp.sh`,
-`build-cloudflared.sh`, `build-apk.sh`), roteiro de teste completo e
+`build-cloudflared.sh`, `build-zxing.sh`, `build-apk.sh`), roteiro de teste completo e
 limitações em [`android-login/README.md`](android-login/README.md).
 
 ## Passo a passo completo (do zero ao primeiro upload)

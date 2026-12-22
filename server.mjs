@@ -27,9 +27,10 @@ db.exec(`PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS links(id TEXT PRIMARY KEY,title TEXT,expires INTEGER,cap INTEGER,active INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,link TEXT,name TEXT,size INTEGER,off INTEGER DEFAULT 0,state TEXT DEFAULT 'recebendo',updated INTEGER,digest TEXT,tries INTEGER DEFAULT 0,due INTEGER DEFAULT 0,note TEXT DEFAULT '');
 CREATE UNIQUE INDEX IF NOT EXISTS dedup ON jobs(digest) WHERE digest IS NOT NULL;
-CREATE INDEX IF NOT EXISTS queue ON jobs(state,due);`)
+CREATE INDEX IF NOT EXISTS queue ON jobs(state,due);
+CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,name TEXT,nickname TEXT DEFAULT '',updated INTEGER);`)
 const run=(q,...a)=>db.prepare(q).run(...a),one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a)
-for(const [table,col] of [['links','album'],['jobs','mediakey']])
+for(const [table,col] of [['links','album'],['jobs','mediakey'],['jobs','device_id'],['jobs','device_name']])
  if(!all(`PRAGMA table_info(${table})`).some(c=>c.name===col))db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} TEXT`)
 run("UPDATE links SET album=title WHERE album IS NULL OR album=''")
 const job=id=>one('SELECT * FROM jobs WHERE id=?',id)
@@ -246,6 +247,17 @@ function serve(privatePort,port){
  check(typeof b.title==='string'&&b.title.trim()&&b.title.length<=80&&album.length<=80&&!/^auto$/i.test(album)&&Number.isInteger(b.days)&&b.days>0&&b.days<=365&&Number.isInteger(b.gb)&&b.gb>0&&b.gb<=100)
  run('INSERT INTO links(id,title,album,expires,cap) VALUES(?,?,?,?,?)',token(),b.title.trim(),album,now()+86400*b.days,b.gb*GiB)
  }else if(u==='/revoke')run('UPDATE links SET active=0 WHERE id=?',b.id)
+ else if(u==='/reactivate'){
+ const l=one('SELECT * FROM links WHERE id=?',b.id);check(l,404,'Link inexistente')
+ // Reativar: se ainda tinha prazo, volta pelo restante; se já expirou,
+ // ganha +7 dias a partir de agora.
+ run('UPDATE links SET active=1,expires=? WHERE id=?',l.expires>now()?l.expires:now()+7*86400,b.id)
+ }
+ else if(u==='/delete-link')run('DELETE FROM links WHERE id=?',b.id) // jobs recebidos ficam
+ else if(u==='/device-nickname'){
+ check(typeof b.id==='string'&&typeof b.nickname==='string'&&b.nickname.trim().length<=60)
+ run("INSERT INTO devices(id,name,nickname,updated) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET nickname=excluded.nickname,updated=excluded.updated",b.id,'Dispositivo desconhecido',b.nickname.trim(),now())
+ }
  else if(u==='/retry')run("UPDATE jobs SET state='fila',tries=0,due=0,note='' WHERE id=? AND state IN ('falha','revisar')",b.id)
  else if(u==='/confirm'){
  check(job(b.id)?.state==='revisar',409)
@@ -265,7 +277,7 @@ function serve(privatePort,port){
  }catch{}
  return send({ok:true,account})
  }else check(u==='/dashboard',404)
- return send({enabled,base:env.PH_URL||'http://127.0.0.1:'+front,links:all('SELECT * FROM links ORDER BY rowid DESC'),jobs:all('SELECT id,name,size,state,tries,note,link,mediakey FROM jobs ORDER BY rowid DESC LIMIT 200 OFFSET ?',Math.max(0,Number(b.page)||0)*200),counts:all('SELECT state,count(*) n FROM jobs GROUP BY state')})
+ return send({enabled,base:env.PH_URL||'http://127.0.0.1:'+front,links:all(`SELECT links.*,(SELECT count(*) FROM jobs WHERE jobs.link=links.id AND jobs.state!='expirado') files,(SELECT coalesce(sum(size),0) FROM jobs WHERE jobs.link=links.id AND jobs.state!='expirado') used FROM links ORDER BY rowid DESC`),jobs:all('SELECT id,name,size,off,state,tries,note,link,mediakey,device_id,device_name FROM jobs ORDER BY rowid DESC LIMIT 200 OFFSET ?',Math.max(0,Number(b.page)||0)*200),devices:all('SELECT * FROM devices'),counts:all('SELECT state,count(*) n FROM jobs GROUP BY state')})
  }
  if(u==='/info')return send({title:link.title,album:link.album||link.title,chunk})
  if(u==='/start'){
@@ -275,12 +287,20 @@ function serve(privatePort,port){
  const stat=fs.statfsSync(root)
  const reserved=one("SELECT coalesce(sum(size-off),0) n FROM jobs WHERE state='recebendo'").n
  check(usage.n<3000&&usage.total+b.size<=link.cap&&stat.bavail*stat.bsize-reserved-b.size>512*2**20,507,'Limite do convite ou espaço insuficiente')
+ const deviceId=typeof b.deviceId==='string'&&/^[A-Za-z0-9_-]{8,80}$/.test(b.deviceId)?b.deviceId:null
+ const deviceName=deviceId&&typeof b.deviceName==='string'?b.deviceName.replace(/[\0-\x1f]/g,' ').trim().slice(0,80)||'Dispositivo desconhecido':'Dispositivo desconhecido'
+ if(deviceId)run("INSERT INTO devices(id,name,nickname,updated) VALUES(?,?,'',?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,updated=excluded.updated",deviceId,deviceName,now())
  const id=token()+'.'+ext
- run('INSERT INTO jobs(id,link,name,size,updated) VALUES(?,?,?,?,?)',id,link.id,b.name,b.size,now())
+ run('INSERT INTO jobs(id,link,name,size,updated,device_id,device_name) VALUES(?,?,?,?,?,?,?)',id,link.id,b.name,b.size,now(),deviceId,deviceName)
  return send({id,off:0})
  }
  const j=job(req.headers['x-id']||'')
  check(j&&j.link===link.id,404,'Envio inexistente')
+ if(u==='/cancel'){
+ check(['recebendo','fila'].includes(j.state)&&!busy.has(j.id),409,'Não dá mais para cancelar: o arquivo já está sendo salvo no Google Fotos.')
+ run('DELETE FROM jobs WHERE id=?',j.id);fs.rmSync(file(j.id),{force:true})
+ return send({cancelled:true,state:'cancelado'})
+ }
  if(u==='/part'){
  check(link.expires>now()&&one('SELECT active FROM links WHERE id=?',link.id).active,403)
  check(j.state==='recebendo'&&!busy.has(j.id)&&Number(req.headers['x-offset'])===j.off&&len===Math.min(chunk,j.size-j.off)&&len>0,409,'Parte fora de ordem')
@@ -296,7 +316,7 @@ function serve(privatePort,port){
  const fresh=job(j.id)
  if(fresh.off===fresh.size&&fresh.state==='recebendo')await finish(fresh)
  const current=job(j.id)
- return send({off:current.off,expired:current.state==='expirado',state:current.state,name:current.name,note:current.note,album:link.album||link.title})
+ return send({off:current.off,size:current.size,expired:current.state==='expirado',state:current.state,name:current.name,note:current.note,album:link.album||link.title})
  }catch(e){if(!e.status&&!(e instanceof SyntaxError))console.error(e.code||e.name)
  send({error:e.status?e.message:'Falha ao processar solicitação'},e.status||(e instanceof SyntaxError?400:500))}
  })

@@ -251,6 +251,28 @@ final class HubEngine {
         return removed;
     }
 
+    /**
+     * Cancelamento pedido pelo convidado no portal: só enquanto o arquivo
+     * ainda não foi enviado ao Google (recebendo/fila). Remove registro e
+     * arquivo parcial. Retorna "cancelado", "conflito" (já enviando ou
+     * confirmado) ou "inexistente".
+     */
+    String cancelJob(String jobId) {
+        if (!tryClaim(jobId)) return "conflito";
+        try {
+            HubDb.Job job = db.getJob(jobId);
+            if (job == null) return "inexistente";
+            if (!"recebendo".equals(job.state) && !"fila".equals(job.state)) {
+                return "conflito";
+            }
+            file(job.id).delete();
+            db.deleteJob(job.id);
+            return "cancelado";
+        } finally {
+            release(jobId);
+        }
+    }
+
     void clean() {
         lastClean = System.currentTimeMillis();
         db.exec("UPDATE jobs SET state='expirado' WHERE state='recebendo' "

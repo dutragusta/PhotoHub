@@ -25,7 +25,7 @@ import java.util.concurrent.Semaphore;
 /**
  * Portal de convidados em Java puro (ServerSocket), replicando a API do
  * server.mjs: GET /,/app.js,/style.css (assets) e POST /info,/start,/part,
- * /status com X-PH/X-Link/X-Id/X-Offset. Escuta em 0.0.0.0:8787 (rede local
+ * /status,/cancel com X-PH/X-Link/X-Id/X-Offset. Escuta em 0.0.0.0:8787 (rede local
  * e túnel). Não há porta administrativa: o painel é a UI nativa do app.
  */
 final class PortalServer {
@@ -229,17 +229,38 @@ final class PortalServer {
                 check(usage[0] < 3000 && usage[1] + size <= link.cap
                                 && free - db.reservedBytes() - size > 512L * 1024 * 1024,
                         507, "Limite do convite ou espaço insuficiente");
+                String deviceId = body.optString("deviceId", "");
+                if (!deviceId.matches("[A-Za-z0-9_-]{8,80}")) deviceId = null;
+                String deviceName = deviceId == null ? "Dispositivo desconhecido"
+                        : body.optString("deviceName", "")
+                                .replaceAll("[\\u0000-\\u001f]", " ").trim();
+                if (deviceName.isEmpty()) deviceName = "Dispositivo desconhecido";
+                if (deviceName.length() > 80) deviceName = deviceName.substring(0, 80);
+                if (deviceId != null) db.upsertDevice(deviceId, deviceName);
                 String id = db.token() + "." + ext;
-                db.insertJob(id, link.id, name, size);
+                db.insertJob(id, link.id, name, size, deviceId, deviceName);
                 JSONObject response = new JSONObject();
                 response.put("id", id);
                 response.put("off", 0);
                 sendJson(out, 200, response);
                 return;
             }
-            check("/part".equals(path) || "/status".equals(path), 404, "Dados inválidos");
+            check("/part".equals(path) || "/status".equals(path)
+                    || "/cancel".equals(path), 404, "Dados inválidos");
             HubDb.Job job = db.getJob(headers.get("x-id"));
             check(job != null && job.link.equals(link.id), 404, "Envio inexistente");
+            if ("/cancel".equals(path)) {
+                parseJson(raw);
+                String result = engine.cancelJob(job.id);
+                check(!"conflito".equals(result), 409,
+                        "Não dá mais para cancelar: o arquivo já está sendo "
+                                + "salvo no Google Fotos.");
+                JSONObject response = new JSONObject();
+                response.put("cancelled", true);
+                response.put("state", "cancelado");
+                sendJson(out, 200, response);
+                return;
+            }
             if ("/part".equals(path)) {
                 // Reserva o job durante a escrita: a limpeza do painel nunca
                 // apaga arquivo de chunk sendo gravado.
@@ -296,6 +317,7 @@ final class PortalServer {
             HubDb.Job current = db.getJob(job.id);
             JSONObject response = new JSONObject();
             response.put("off", current.off);
+            response.put("size", current.size);
             response.put("expired", "expirado".equals(current.state));
             response.put("state", current.state);
             response.put("name", current.name);
