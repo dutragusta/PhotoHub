@@ -2,6 +2,48 @@
 
 Portal de recebimento privado por convite. O Node.js roda no Termux e usa SQLite integrado. O adaptador chama o gotohp-cli em Debian ARM64 via PRoot, que executa programas Linux no Android sem root. O pacote contém o código do PhotoHub. O CLI é um projeto independente baixado e compilado no aparelho.
 
+## Passo a passo completo (do zero ao primeiro upload)
+
+Testado de ponta a ponta em 22/12/2026 num Moto G9 Play: foto enviada pelo link de convite chegou ao Google Fotos em **qualidade original** e com o aviso **“Este item não consome espaço no armazenamento da sua conta”**. A integração continua não oficial e pode mudar; preserve outra cópia dos originais.
+
+1. **Instale o Termux** (F-Droid ou GitHub, não a versão antiga da Play Store) e abra o app.
+2. **Baixe o PhotoHub** no Termux:
+   ```bash
+   pkg update && pkg install -y git
+   termux-setup-storage
+   cd ~ && git clone https://github.com/dutragusta/PhotoHub.git
+   cd ~/PhotoHub
+   ```
+3. **Instale o servidor** (cria a senha do painel, 12+ caracteres, e roda os testes):
+   ```bash
+   bash install.sh
+   ```
+4. **Compile o gotohp-cli** dentro do Debian ARM64 (demora alguns minutos):
+   ```bash
+   bash build-cli.sh
+   bash cli.sh creds list   # esperado por enquanto: No credentials found
+   ```
+5. **Ligue o servidor** e deixe rodando nesta sessão do Termux:
+   ```bash
+   bash start.sh
+   # Portal http://127.0.0.1:8787 · Painel http://127.0.0.1:8788
+   ```
+6. **Baixe o app de login**: em [Releases](https://github.com/dutragusta/PhotoHub/releases), baixe o `PhotoHub-Login.apk` mais recente no próprio aparelho e instale (o Android pede permissão para instalar apps de fora da Play Store). SHA-256 da v1.0: `d826516c951a7ac2302a0d94d580fde1bbf16d2d15bf03beb3fd663e2c1c67ae`; certificado de assinatura SHA-256: `c37a0ce656bea19f19e74ddc4108e4111af8de9448402d2e40f379e3d0b63487`. Código-fonte em `android-login/`.
+7. **Conecte a conta Google**: abra o PhotoHub Login, digite a senha do painel (passo 3), toque em **Entrar com Google**, entre com a conta dedicada e toque em **I agree**. O app entrega o token direto ao PhotoHub local; nada fica salvo no app. Se o envio direto falhar, use **Copiar token** e cole numa nova sessão do Termux com `bash conta.sh`.
+8. **Confira a conta** numa nova sessão do Termux:
+   ```bash
+   cd ~/PhotoHub && bash cli.sh creds list   # a conta ativa tem *
+   ```
+9. **Ative a fila de backup** e reinicie o servidor (Ctrl+C na sessão dele):
+   ```bash
+   sed -i 's/^PH_BACKUP=.*/PH_BACKUP=1/' ~/.photohub/config
+   bash start.sh
+   ```
+   Atenção: fotos já na fila começam a enviar assim que o backup liga.
+10. **Teste pelo painel**: abra `http://127.0.0.1:8788`, entre com a senha, crie um link de convite, abra o link e envie uma foto descartável. Acompanhe o job no painel: `fila` → `enviando` → `revisar`.
+11. **Confirme no Google Fotos** se a foto chegou em qualidade original e sem consumir cota. Estando lá, clique em **Confirmar backup** no painel para limpar a cópia local.
+12. Para mandar o link para pessoas fora da sua rede, siga “Compartilhar fora de casa” abaixo (túnel Cloudflare apontando só para a porta 8787, nunca para a 8788).
+
 ## Primeiro teste sem Google
 
 Com o ZIP em Downloads, abra o Termux atualizado. Conceda a permissão de arquivos na primeira etapa. Trabalhe na pasta pessoal do Termux para manter permissões e execução de scripts.
@@ -124,7 +166,7 @@ python -m playwright install chromium
 python browser_test.py
 ```
 
-Pendente de validação real em Chromium, Safari/iOS, Android/Termux, compilação ARM64, credenciais, cota, formatos HEIC/MOV, túnel externo e reinício via Termux:Boot. Antes de usar com um evento, teste um vídeo maior que 2 MiB, interrompa a rede, retome e confira no Google Fotos antes de limpar. Teste revogação usando outro aparelho em 4G.
+Validado em aparelho real (Moto G9 Play, 22/12/2026): compilação ARM64, login pelo app companheiro, upload pelo painel e foto em qualidade original sem consumo de cota. Pendente de validação: Chromium, Safari/iOS, formatos HEIC/MOV, túnel externo e reinício via Termux:Boot. Antes de usar com um evento, teste um vídeo maior que 2 MiB, interrompa a rede, retome e confira no Google Fotos antes de limpar. Teste revogação usando outro aparelho em 4G.
 
 ## Referências consultadas
 

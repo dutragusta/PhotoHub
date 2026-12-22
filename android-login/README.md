@@ -44,6 +44,10 @@ bash build-apk.sh
 Sem `KEYSTORE`, o script assina com uma chave de debug descartável — esse APK
 não atualiza uma instalação feita com outra assinatura.
 
+## Baixar
+
+APK pronto em [Releases](https://github.com/dutragusta/PhotoHub/releases) (`PhotoHub-Login.apk`). SHA-256 da v1.0: `d826516c951a7ac2302a0d94d580fde1bbf16d2d15bf03beb3fd663e2c1c67ae`; certificado de assinatura SHA-256: `c37a0ce656bea19f19e74ddc4108e4111af8de9448402d2e40f379e3d0b63487`.
+
 ## Usar
 
 1. No Termux: `cd ~/PhotoHub && bash start.sh` (deixe rodando).
