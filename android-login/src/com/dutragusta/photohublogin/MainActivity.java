@@ -38,6 +38,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -129,6 +130,9 @@ public class MainActivity extends Activity {
     private Button closedToggleButton;
     private LinearLayout closedLinksLayout;
     private boolean showClosedLinks;
+    // Menu ••• de um link aberto: o refresh de 5s não reconstrói a
+    // lista enquanto ele estiver na tela (senão o menu fecha sozinho).
+    private boolean linkMenuOpen;
     private LinearLayout jobsLayout;
     private final Runnable panelRefresh = new Runnable() {
         @Override
@@ -581,41 +585,193 @@ public class MainActivity extends Activity {
         showQrCode(link);
     }
 
-    private Button editLinkButton(HubDb.Link link) {
-        Button edit = new Button(this);
-        edit.setText("Editar");
-        edit.setOnClickListener(v -> showEditLink(link));
-        return edit;
+    private void copyLink(HubDb.Link link) {
+        copyText(linkUrl(link));
+        statusView.setText("Link copiado:\n" + linkUrl(link));
+    }
+
+    private void shareLink(HubDb.Link link) {
+        Intent intent = new Intent(Intent.ACTION_SEND);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_TEXT,
+                "Envie suas fotos para \"" + link.title + "\": "
+                        + linkUrl(link));
+        startActivity(Intent.createChooser(intent, "Compartilhar link"));
     }
 
     /**
      * Abre o álbum no Google Fotos para o dono compartilhar uma vez
      * (o gotohp não compartilha sozinho). Sem key ainda — álbum só é
-     * criado no primeiro upload — o botão explica em vez de abrir.
+     * criado no primeiro upload — explica em vez de abrir.
      */
-    private Button openAlbumButton(HubDb.Link link) {
-        Button open = new Button(this);
-        open.setText("Abrir/compartilhar álbum");
+    private void openAlbum(HubDb.Link link) {
         String albumUrl = HubDb.get(this).albumUrlFor(link.album);
-        open.setOnClickListener(v -> {
-            if (albumUrl.isEmpty()) {
-                statusView.setText("O álbum \"" + link.album + "\" ainda "
-                        + "não foi criado no Google Fotos: este botão fica "
-                        + "disponível após o primeiro upload confirmado. "
-                        + "Depois, abra o álbum e compartilhe uma vez no "
-                        + "Google Fotos para a pessoa ver sem login.");
-                return;
+        if (albumUrl.isEmpty()) {
+            statusView.setText("O álbum \"" + link.album + "\" ainda "
+                    + "não foi criado no Google Fotos: esta opção fica "
+                    + "disponível após o primeiro upload confirmado. "
+                    + "Depois, abra o álbum e compartilhe uma vez no "
+                    + "Google Fotos para a pessoa ver sem login.");
+            return;
+        }
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(albumUrl)));
+        } catch (Exception e) {
+            copyText(albumUrl);
+            statusView.setText("Não consegui abrir o álbum; link "
+                    + "copiado:\n" + albumUrl);
+        }
+    }
+
+    private void confirmRevokeLink(HubDb.Link link) {
+        new AlertDialog.Builder(this)
+                .setTitle("Revogar link?")
+                .setMessage("Os envios param na hora e o link vai para "
+                        + "\"Links encerrados\", onde dá para reativar "
+                        + "ou excluir.")
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Revogar", (dialog, which) -> {
+                    HubDb.get(this).revokeLink(link.id);
+                    refreshPanel();
+                })
+                .show();
+    }
+
+    private void confirmDeleteLink(HubDb.Link link) {
+        new AlertDialog.Builder(this)
+                .setTitle("Excluir link definitivamente?")
+                .setMessage("O link \"" + link.title + "\" some de vez "
+                        + "e não dá para reativar. Os arquivos já "
+                        + "recebidos não são apagados.")
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Excluir", (dialog, which) -> {
+                    HubDb.get(this).deleteLink(link.id);
+                    refreshPanel();
+                })
+                .show();
+    }
+
+    private void reactivateLink(HubDb.Link link) {
+        HubDb.get(this).reactivateLink(link.id);
+        statusView.setText("Link reativado: " + link.title
+                + (link.expires > HubDb.now()
+                        ? " (vale pelo prazo restante)."
+                        : " (ganhou +7 dias)."));
+        refreshPanel();
+    }
+
+    /**
+     * Menu de ações do link (•••). Antes eram 5–6 botões lado a lado:
+     * estouravam a largura, os últimos espremiam e quebravam letra a
+     * letra (EDI/TA/R), esticando a altura da linha e abrindo um vão
+     * enorme entre um link e outro.
+     */
+    private void showLinkMenu(View anchor, HubDb.Link link, boolean active) {
+        PopupMenu menu = new PopupMenu(this, anchor);
+        android.view.Menu items = menu.getMenu();
+        items.add(0, 1, 0, "Copiar link");
+        items.add(0, 2, 1, "QR code");
+        items.add(0, 3, 2, "Compartilhar");
+        items.add(0, 4, 3, "Editar");
+        if (!link.album.isEmpty()) {
+            items.add(0, 5, 4, "Abrir/compartilhar álbum");
+        }
+        if (active) {
+            items.add(0, 6, 5, "Revogar");
+        } else {
+            items.add(0, 7, 5, "Reativar");
+            items.add(0, 8, 6, "Excluir");
+        }
+        menu.setOnMenuItemClickListener(item -> {
+            switch (item.getItemId()) {
+                case 1: copyLink(link); break;
+                case 2: showQrCode(link); break;
+                case 3: shareLink(link); break;
+                case 4: showEditLink(link); break;
+                case 5: openAlbum(link); break;
+                case 6: confirmRevokeLink(link); break;
+                case 7: reactivateLink(link); break;
+                case 8: confirmDeleteLink(link); break;
+                default: return false;
             }
-            try {
-                startActivity(new Intent(Intent.ACTION_VIEW,
-                        Uri.parse(albumUrl)));
-            } catch (Exception e) {
-                copyText(albumUrl);
-                statusView.setText("Não consegui abrir o álbum; link "
-                        + "copiado:\n" + albumUrl);
-            }
+            return true;
         });
-        return open;
+        linkMenuOpen = true;
+        menu.setOnDismissListener(m -> linkMenuOpen = false);
+        menu.show();
+    }
+
+    /**
+     * Item compacto da lista de links: título, álbum e resumo curto à
+     * esquerda; botão ••• à direita com todas as ações.
+     */
+    private View linkItemView(HubDb.Link link, boolean active,
+                              long[] usage, long[] history,
+                              SimpleDateFormat format) {
+        LinearLayout item = new LinearLayout(this);
+        item.setOrientation(LinearLayout.HORIZONTAL);
+        item.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        item.setPadding(0, dp(8), 0, dp(8));
+        item.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView title = text(link.title, 16, true);
+        title.setPadding(0, 0, 0, 0);
+        texts.addView(title);
+        StringBuilder summary = new StringBuilder();
+        summary.append(link.album.isEmpty()
+                ? "Sem álbum (biblioteca)" : "Álbum: " + link.album);
+        if (link.shareUrl != null && !link.shareUrl.isEmpty()) {
+            summary.append(" · link do álbum salvo");
+        }
+        summary.append("\n")
+                .append(usage[0]).append(" arquivo(s) · ")
+                .append(history[0]).append(" confirmado(s) · ")
+                .append(history[1]).append(" aparelho(s)")
+                .append("\n")
+                .append(formatBytes(usage[1])).append(" de ")
+                .append(link.cap / HubEngine.GIB).append(" GiB");
+        if (history[2] > 0 && history[2] != usage[1]) {
+            summary.append(" · ").append(formatBytes(history[2]))
+                    .append(" salvos");
+        }
+        summary.append(active
+                ? " · até " + format.format(new Date(link.expires * 1000))
+                : " · encerrado");
+        if (history[3] > 0) {
+            summary.append("\nÚltimo envio: ")
+                    .append(format.format(new Date(history[3] * 1000)));
+        }
+        TextView detail = text(summary.toString(), 14, false);
+        detail.setPadding(0, dp(2), dp(8), 0);
+        texts.addView(detail);
+        item.addView(texts);
+
+        Button menuButton = new Button(this);
+        menuButton.setText("•••");
+        menuButton.setTextSize(18);
+        menuButton.setContentDescription("Opções do link " + link.title);
+        menuButton.setMinWidth(0);
+        menuButton.setMinimumWidth(0);
+        menuButton.setPadding(dp(10), dp(6), dp(10), dp(6));
+        menuButton.setLayoutParams(new LinearLayout.LayoutParams(
+                dp(52), ViewGroup.LayoutParams.WRAP_CONTENT));
+        menuButton.setOnClickListener(v -> showLinkMenu(v, link, active));
+        item.addView(menuButton);
+        return item;
+    }
+
+    private View linkSeparator() {
+        View separator = new View(this);
+        separator.setBackgroundColor(Color.rgb(221, 226, 218));
+        separator.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
+        return separator;
     }
 
     /**
@@ -875,103 +1031,28 @@ public class MainActivity extends Activity {
             });
         }).start();
 
+        if (linkMenuOpen) return;
         HubDb db = HubDb.get(this);
         linksLayout.removeAllViews();
         closedLinksLayout.removeAllViews();
         SimpleDateFormat format = new SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.US);
         int closedCount = 0;
+        boolean firstActive = true;
+        boolean firstClosed = true;
         for (HubDb.Link link : db.listLinks()) {
             boolean active = link.active == 1 && link.expires > HubDb.now();
             long[] usage = db.linkUsage(link.id);
             long[] history = db.linkHistory(link.id);
-            String detail = link.title + " · " + (link.album.isEmpty() ? "sem álbum (biblioteca)" : "álbum: " + link.album)
-                    + (link.shareUrl != null && !link.shareUrl.isEmpty()
-                            ? "\nÁlbum compartilhado: " + link.shareUrl : "")
-                    + "\n"
-                    + usage[0] + " arquivo(s) · " + formatBytes(usage[1])
-                    + "\nHistórico: " + history[0] + " confirmado(s) · "
-                    + history[1] + " aparelho(s) · "
-                    + formatBytes(history[2]) + " salvos"
-                    + (history[3] > 0 ? " · último envio "
-                            + format.format(new Date(history[3] * 1000))
-                            : " · nenhum envio ainda")
-                    + " de " + link.cap / HubEngine.GIB + " GiB · "
-                    + (active ? "até " + format.format(new Date(link.expires * 1000))
-                            : "Encerrado");
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
+            View item = linkItemView(link, active, usage, history, format);
             if (active) {
-                linksLayout.addView(text(detail, 15, false));
-                Button copy = new Button(this);
-                copy.setText("Copiar link");
-                copy.setOnClickListener(v -> {
-                    copyText(linkUrl(link));
-                    statusView.setText("Link copiado:\n" + linkUrl(link));
-                });
-                row.addView(copy);
-                Button qr = new Button(this);
-                qr.setText("QR code");
-                qr.setOnClickListener(v -> showQrCode(link));
-                row.addView(qr);
-                Button share = new Button(this);
-                share.setText("Compartilhar");
-                share.setOnClickListener(v -> {
-                    Intent intent = new Intent(Intent.ACTION_SEND);
-                    intent.setType("text/plain");
-                    intent.putExtra(Intent.EXTRA_TEXT,
-                            "Envie suas fotos para \"" + link.title + "\": "
-                                    + linkUrl(link));
-                    startActivity(Intent.createChooser(intent, "Compartilhar link"));
-                });
-                row.addView(share);
-                row.addView(editLinkButton(link));
-                if (!link.album.isEmpty()) row.addView(openAlbumButton(link));
-                Button revoke = new Button(this);
-                revoke.setText("Revogar");
-                revoke.setOnClickListener(v -> new AlertDialog.Builder(this)
-                        .setTitle("Revogar link?")
-                        .setMessage("Os envios param na hora e o link vai para "
-                                + "\"Links encerrados\", onde dá para reativar "
-                                + "ou excluir.")
-                        .setNegativeButton("Cancelar", null)
-                        .setPositiveButton("Revogar", (dialog, which) -> {
-                            db.revokeLink(link.id);
-                            refreshPanel();
-                        })
-                        .show());
-                row.addView(revoke);
-                linksLayout.addView(row);
+                if (!firstActive) linksLayout.addView(linkSeparator());
+                firstActive = false;
+                linksLayout.addView(item);
             } else {
                 closedCount++;
-                closedLinksLayout.addView(text(detail, 15, false));
-                row.addView(editLinkButton(link));
-                if (!link.album.isEmpty()) row.addView(openAlbumButton(link));
-                Button reactivate = new Button(this);
-                reactivate.setText("Reativar");
-                reactivate.setOnClickListener(v -> {
-                    db.reactivateLink(link.id);
-                    statusView.setText("Link reativado: " + link.title
-                            + (link.expires > HubDb.now()
-                                    ? " (vale pelo prazo restante)."
-                                    : " (ganhou +7 dias)."));
-                    refreshPanel();
-                });
-                row.addView(reactivate);
-                Button delete = new Button(this);
-                delete.setText("Excluir");
-                delete.setOnClickListener(v -> new AlertDialog.Builder(this)
-                        .setTitle("Excluir link definitivamente?")
-                        .setMessage("O link \"" + link.title + "\" some de vez "
-                                + "e não dá para reativar. Os arquivos já "
-                                + "recebidos não são apagados.")
-                        .setNegativeButton("Cancelar", null)
-                        .setPositiveButton("Excluir", (dialog, which) -> {
-                            db.deleteLink(link.id);
-                            refreshPanel();
-                        })
-                        .show());
-                row.addView(delete);
-                closedLinksLayout.addView(row);
+                if (!firstClosed) closedLinksLayout.addView(linkSeparator());
+                firstClosed = false;
+                closedLinksLayout.addView(item);
             }
         }
         if (linksLayout.getChildCount() == 0) {

@@ -2,7 +2,7 @@
 
 Portal de recebimento privado por convite. O Node.js roda no Termux e usa SQLite integrado. O adaptador chama o gotohp-cli em Debian ARM64 via PRoot, que executa programas Linux no Android sem root. O pacote contém o código do PhotoHub. O CLI é um projeto independente baixado e compilado no aparelho.
 
-## Modo standalone: tudo no APK, sem Termux (2.5)
+## Modo standalone: tudo no APK, sem Termux (2.6)
 
 A partir da versão 2.0, o app Android (`android-login/`) também roda o
 PhotoHub inteiro sozinho, sem Termux/proot/Debian: portal de convidados,
@@ -13,7 +13,7 @@ são separados.
 
 Uso rápido:
 
-1. Instale o APK 2.5 no aparelho servidor (ex.: Moto G9 Play), abra o app e
+1. Instale o APK 2.6 no aparelho servidor (ex.: Moto G9 Play), abra o app e
    toque em **Entrar com Google (standalone)** para conectar a conta dedicada.
 2. Toque em **Ligar servidor** (notificação fixa "PhotoHub rodando"; o
    aparelho precisa ficar ligado, na tomada e com internet) e aceite a
@@ -121,6 +121,17 @@ Uso rápido:
 > manter a tela aberta — fechar ou bloquear pausa o envio, e ao reabrir
 > basta selecionar o mesmo arquivo para retomar. Nem todo navegador
 > permite Wake Lock (ex.: HTTP na rede local); nesse caso vale o aviso.
+
+
+> **Novidades da 2.6:** lista de links compacta no app e no painel web — cada link é
+> um item curto (título, álbum e resumo em poucas linhas) com botão
+> **•••** à direita abrindo o menu de ações (Copiar link, QR code,
+> Compartilhar, Editar, Abrir/compartilhar álbum, Revogar; nos
+> encerrados: Reativar, Editar, Excluir). Isso corrige os espaços
+> enormes entre links: antes os 5–6 botões lado a lado estouravam a
+> largura, os últimos espremiam e quebravam letra a letra, esticando a
+> altura da linha. O resumo não repete mais a mesma informação em duas
+> linhas.
 
 Detalhes de implementação, compilação (`build-gotohp.sh`,
 `build-cloudflared.sh`, `build-zxing.sh`, `build-apk.sh`), roteiro de teste completo e

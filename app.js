@@ -24,6 +24,28 @@ function row(parent,title,desc){
  d.append(el('em',desc));r.append(d);$(parent).append(r);return r
 }
 const fmtBytes=n=>n>=2**30?(n/2**30).toFixed(2)+' GiB':(n/2**20).toFixed(2)+' MiB'
+let linkMenuOpen=false
+// Menu de ações do link (•••), igual ao app: a lista fica compacta e
+// as ações (copiar, editar, revogar…) moram no menu da direita.
+function linkMenu(actions){
+ const wrap=el('div','','link-actions')
+ const menu=el('div','','link-menu');menu.hidden=true
+ const toggle=el('button','•••','soft link-menu-toggle')
+ toggle.title='Opções do link';toggle.setAttribute('aria-label','Opções do link')
+ toggle.onclick=()=>{
+  const open=menu.hidden
+  if(typeof document.querySelectorAll==='function')
+   for(const m of document.querySelectorAll('.link-menu'))m.hidden=true
+  menu.hidden=!open;linkMenuOpen=open
+ }
+ for(const action of actions){
+  if(!action)continue
+  const original=action.onclick
+  action.onclick=event=>{menu.hidden=true;linkMenuOpen=false;if(original)original(event)}
+  menu.append(action)
+ }
+ wrap.append(toggle,menu);return wrap
+}
 let editingId=null
 function startEdit(l){
  editingId=l.id
@@ -48,20 +70,30 @@ async function dashboard(url='dashboard',args={}){
  for(const c of d.counts){const box=el('div',c.state);box.append(el('b',c.n));$('stats').append(box)}
  for(const l of d.links){
  const active=l.active&&l.expires*1000>Date.now()
- const usage=(l.files||0)+' arquivo(s) · '+fmtBytes(l.used||0)+' de '+(l.cap/2**30)+' GiB'
- const hist=l.history?' · Histórico: '+(l.history.confirmedFiles||0)+' confirmado(s) · '+(l.history.devices||0)+' dispositivo(s) · '+fmtBytes(l.history.savedBytes||0)+' salvos · última atividade '+(l.history.lastAt?new Date(l.history.lastAt*1000).toLocaleString('pt-BR'):'—'):''
- const r=row(active?'links':'closedLinks',l.title,(l.album?'Álbum: '+l.album:'Sem álbum (biblioteca)')+' · '+usage+hist+' · '+(active?'até '+new Date(l.expires*1000).toLocaleString('pt-BR'):'Encerrado'))
- if(active)r.append(button('Copiar link',async()=>{
+ const hist=l.history||{}
+ const summary=(l.album?'Álbum: '+l.album:'Sem álbum (biblioteca)')
+  +(validShareUrl(l.share_url)?' · link do álbum salvo':'')
+  +' · '+(l.files||0)+' arquivo(s) · '+(hist.confirmedFiles||0)+' confirmado(s)'
+  +' · '+(hist.devices||0)+' aparelho(s) · '+fmtBytes(l.used||0)+' de '+(l.cap/2**30)+' GiB'
+  +(hist.savedBytes&&hist.savedBytes!==(l.used||0)?' · '+fmtBytes(hist.savedBytes)+' salvos':'')
+  +' · '+(active?'até '+new Date(l.expires*1000).toLocaleString('pt-BR'):'Encerrado')
+  +(hist.lastAt?' · último envio '+new Date(hist.lastAt*1000).toLocaleString('pt-BR'):'')
+ const r=row(active?'links':'closedLinks',l.title,summary)
+ const copy=button('Copiar link',async()=>{
  const value=d.base+'/#'+l.id
  try{await navigator.clipboard.writeText(value);$('error').textContent='Link copiado'}catch{prompt('Copie o link',value)}
- }),button('Editar',async()=>startEdit(l)),
- button('Revogar',()=>confirm('Encerrar os envios deste link? Ele vai para Links encerrados.')&&dashboard('revoke',{id:l.id})))
- if(l.album&&validShareUrl(l.album_url))r.append(shareAnchor(validShareUrl(l.album_url),'Abrir/compartilhar álbum','soft share-link'))
- else if(l.album){const b=button('Abrir/compartilhar álbum',async()=>{$('error').textContent='O álbum "'+l.album+'" ainda não foi criado no Google Fotos: o botão fica disponível após o primeiro upload confirmado. Depois, abra o álbum e compartilhe uma vez no Google Fotos para a pessoa ver sem login.'});b.title='Disponível após o primeiro upload';r.append(b)}
- if(active&&validShareUrl(l.share_url)&&validShareUrl(l.share_url)!==validShareUrl(l.album_url))r.append(shareAnchor(validShareUrl(l.share_url),'Ver álbum compartilhado','soft share-link'))
- if(!active)r.append(button('Editar',async()=>startEdit(l)),
- button('Reativar',()=>dashboard('reactivate',{id:l.id})),
- button('Excluir',()=>confirm('Excluir este link definitivamente? Os arquivos já recebidos não são apagados.')&&dashboard('delete-link',{id:l.id})))
+ })
+ const albumAction=l.album?(validShareUrl(l.album_url)
+  ?shareAnchor(validShareUrl(l.album_url),'Abrir/compartilhar álbum','soft share-link')
+  :button('Abrir/compartilhar álbum',async()=>{$('error').textContent='O álbum "'+l.album+'" ainda não foi criado no Google Fotos: esta opção fica disponível após o primeiro upload confirmado. Depois, abra o álbum e compartilhe uma vez no Google Fotos para a pessoa ver sem login.'}))
+  :null
+ const sharedAction=active&&validShareUrl(l.share_url)&&validShareUrl(l.share_url)!==validShareUrl(l.album_url)
+  ?shareAnchor(validShareUrl(l.share_url),'Ver álbum compartilhado','soft share-link'):null
+ if(active)r.append(linkMenu([copy,button('Editar',async()=>startEdit(l)),albumAction,sharedAction,
+ button('Revogar',()=>confirm('Encerrar os envios deste link? Ele vai para Links encerrados.')&&dashboard('revoke',{id:l.id}))]))
+ else r.append(linkMenu([copy,button('Reativar',()=>dashboard('reactivate',{id:l.id})),
+ button('Editar',async()=>startEdit(l)),albumAction,
+ button('Excluir',()=>confirm('Excluir este link definitivamente? Os arquivos já recebidos não são apagados.')&&dashboard('delete-link',{id:l.id}))]))
  }
  if(!$('links').children.length)$('links').append(el('p','Nenhum link ativo.'))
  if(!$('closedLinks').children.length)$('closedLinks').append(el('p','Nenhum link encerrado.'))
@@ -657,7 +689,7 @@ if(admin){
  $('prev').onclick=()=>{page--;dashboard().catch(error)}
  $('next').onclick=()=>{page++;dashboard().catch(error)}
  if(key)dashboard().catch(error)
- setInterval(()=>{if(key&&!document.hidden)dashboard().catch(error)},10000)
+ setInterval(()=>{if(key&&!document.hidden&&!linkMenuOpen)dashboard().catch(error)},10000)
 }else{
  $('mode').textContent='Envio de arquivos'
  api('info').then(({title,album,shareUrl,chunk})=>{

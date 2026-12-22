@@ -165,7 +165,7 @@ fase 2 (login standalone → foto de teste → conferir o álbum **PhotoHub
 Standalone** no Google Fotos). O token do teste anterior já foi consumido/
 expirou; é só entrar de novo.
 
-### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.2`, versionCode 7; melhorias na `2.1`, versionCode 8; correções na `2.2`, versionCode 9; miniaturas no portal na `2.3`, versionCode 10; pacote completo na `2.4`, versionCode 11; editar link, link automático do álbum e melhorias 1–5 na `2.5`, versionCode 12)
+### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.2`, versionCode 7; melhorias na `2.1`, versionCode 8; correções na `2.2`, versionCode 9; miniaturas no portal na `2.3`, versionCode 10; pacote completo na `2.4`, versionCode 11; editar link, link automático do álbum e melhorias 1–5 na `2.5`, versionCode 12; lista de links compacta com menu ••• na `2.6`, versionCode 13)
 
 Confirmado no Moto G9 Play com o `1.3-proto`: login standalone e foto de
 teste fecharam o ciclo — álbum **PhotoHub Standalone** criado, qualidade
@@ -228,7 +228,7 @@ dentro do app, sem Termux:
   a rede permitir saída TCP/853); o cgo conserta a resolução dos hosts
   seguintes via DNS do sistema.
 
-Compilar a 2.5:
+Compilar a 2.6:
 
 ```bash
 bash build-gotohp.sh       # libgotohp.so (cgo+NDK)
@@ -243,7 +243,7 @@ teste continuam funcionando como antes.
 
 Roteiro de teste no aparelho:
 
-1. Instale o APK 2.5 por cima do atual (mesma assinatura) e abra o app.
+1. Instale o APK 2.6 por cima do atual (mesma assinatura) e abra o app.
    A conta standalone já conectada continua valendo.
 2. Toque em **Ligar servidor** e aceite a permissão de notificações. Deve
    aparecer a notificação fixa "PhotoHub rodando".
@@ -444,3 +444,26 @@ Pacote 2.5 (versionCode 12):
   durante o envio (fechar/bloquear pausa; reabrir e selecionar o mesmo
   arquivo retoma). (4) **Histórico por link** no painel nativo e web.
   Testes Node 33/33; túnel/notificações/Wake Lock só validam no aparelho.
+
+Pacote 2.6 (versionCode 13):
+
+- **Lista de links compacta com menu •••** (app e painel web): cada
+  link vira item curto — título, álbum e resumo (arquivos, confirmados,
+  aparelhos, espaço usado/cota, validade, último envio) — com botão
+  **•••** à direita abrindo `PopupMenu` com Copiar link, QR code,
+  Compartilhar, Editar, Abrir/compartilhar álbum (quando há álbum) e
+  Revogar; links encerrados: Copiar link, QR code, Compartilhar,
+  Editar, Abrir/compartilhar álbum, Reativar e Excluir. Ações
+  destrutivas mantêm a confirmação. Separador discreto entre itens.
+- **Causa dos espaços enormes corrigida**: a fileira horizontal de
+  5–6 botões estourava a largura da tela; os últimos botões recebiam
+  largura mínima, o texto quebrava letra a letra (EDI/TA/R) e a altura
+  da linha explodia, abrindo um vão entre um link e outro. Sem a
+  fileira de botões, a lista fica contínua. O refresh de 5s não
+  reconstrói a lista enquanto o menu estiver aberto.
+- Resumo sem duplicar informação (antes: "N arquivo(s) · X" e
+  "Histórico: N confirmado(s)…" repetiam contagens) e sem imprimir a
+  URL longa do álbum compartilhado (mostra "link do álbum salvo").
+- Java conferido com `javac`; painel web espelha o menu (••• com
+  lista suspensa) e o resumo curto. Só valida no aparelho: abertura do
+  menu, toque e rolagem da lista no Moto G9.
