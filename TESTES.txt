@@ -1,0 +1,23 @@
+v24.24.0
+Linux x86_64
+Bash e JS passaram na verificação sintática
+Portal http://127.0.0.1:26261
+Painel http://127.0.0.1:26262
+▶ PhotoHub HTTP + SQLite
+  ✔ autenticação, isolamento e convite (108.294369ms)
+  ✔ extensão, assinatura e cota (6.63799ms)
+Portal http://127.0.0.1:26261
+Painel http://127.0.0.1:26262
+  ✔ retomada após reinício e ordem das partes (214.117677ms)
+  ✔ repetição automática, retenção e limpeza (2045.78948ms)
+  ✔ deduplicação e revogação (12.054098ms)
+✔ PhotoHub HTTP + SQLite (2663.874452ms)
+✔ Cliente retoma após resposta perdida e separa arquivos com metadados iguais (11.416601ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2748.433834

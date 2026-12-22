@@ -1,0 +1,3 @@
+PH_BACKUP=0
+PH_URL=http://127.0.0.1:8787
+PH_CLI="$PWD/cli.sh"

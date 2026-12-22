@@ -1,0 +1,31 @@
+import vm from 'node:vm'
+import fs from 'node:fs'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+class Element {
+ constructor(){this.children=[]}
+ append(...children){this.children.push(...children)}
+ get firstChild(){return this.children[0]}
+ querySelector(){return this.firstChild.firstChild}
+}
+test('Cliente retoma após resposta perdida e separa arquivos com metadados iguais',async()=>{
+ const ids={},storage=new Map(),parts=[],files=[]
+ let lose=true
+ const ctx=vm.createContext({document:{documentElement:{dataset:{mode:'portal'}},createElement:()=>new Element(),getElementById:id=>ids[id]??=new Element()},location:{hash:'#abc'},sessionStorage:{},localStorage:{setItem:(k,v)=>storage.set(k,v),getItem:k=>storage.get(k),removeItem:k=>storage.delete(k)},Blob,crypto,AbortSignal,setTimeout:f=>f(),fetch:async(url,opts)=>{
+ const i=Number(opts.headers['X-Id'])
+ if(url==='/info')return Response.json({title:'Viagem',chunk:4})
+ if(url==='/start'){files.push('');return Response.json({id:String(files.length-1)})}
+ if(url==='/part'){
+ parts.push(opts.headers['X-Offset']);files[i]+=await opts.body.text()
+ if(lose){lose=false;throw Error('resposta perdida')}
+ }
+ return Response.json({off:files[i].length})
+ }})
+ vm.runInContext(fs.readFileSync('app.js','utf8'),ctx)
+ ctx.f=Object.assign(new Blob(['12345678']),{name:'foto.jpg',lastModified:1})
+ await vm.runInContext('upload(f,4)',ctx)
+ assert.deepEqual(parts,['0','4']);assert.equal(files[0],'12345678')
+ storage.set(JSON.stringify(['abc','foto.jpg',8,1]),JSON.stringify({id:'0',hashes:['diferente']}))
+ await vm.runInContext('upload(f,4)',ctx)
+ assert.equal(files[1],'12345678')
+})

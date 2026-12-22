@@ -1,0 +1,185 @@
+import http from 'node:http'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import {DatabaseSync} from 'node:sqlite'
+import {execFile} from 'node:child_process'
+import {promisify} from 'node:util'
+import {createInterface} from 'node:readline/promises'
+process.umask(0o077)
+const env=process.env, root=path.resolve(env.PH_HOME||path.join(os.homedir(),'.photohub'))
+fs.mkdirSync(root,{recursive:true,mode:0o700})
+const file=id=>path.join(root,id), token=()=>crypto.randomBytes(24).toString('hex')
+const pass=p=>crypto.scryptSync(p,salt,32), now=()=>Math.floor(Date.now()/1000)
+const salt=fs.existsSync(file('salt'))?fs.readFileSync(file('salt')):crypto.randomBytes(32)
+if(process.argv[2]==='password'){
+ const rl=createInterface({input:process.stdin,terminal:false})
+ const [p]=await (async()=>{for await(const line of rl)return [line];return []})()
+ rl.close()
+ if(!p||p.length<12)throw Error('Use ao menos 12 caracteres')
+ fs.writeFileSync(file('salt'),salt);fs.writeFileSync(file('password'),pass(p));process.exit()
+}
+if(!fs.existsSync(file('password')))throw Error('Execute bash senha.sh antes de iniciar')
+const secret=fs.readFileSync(file('password'))
+const db=new DatabaseSync(file('hub.sqlite'))
+db.exec(`PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS links(id TEXT PRIMARY KEY,title TEXT,expires INTEGER,cap INTEGER,active INTEGER DEFAULT 1);
+CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,link TEXT,name TEXT,size INTEGER,off INTEGER DEFAULT 0,state TEXT DEFAULT 'recebendo',updated INTEGER,digest TEXT,tries INTEGER DEFAULT 0,due INTEGER DEFAULT 0,note TEXT DEFAULT '');
+CREATE UNIQUE INDEX IF NOT EXISTS dedup ON jobs(digest) WHERE digest IS NOT NULL;
+CREATE INDEX IF NOT EXISTS queue ON jobs(state,due);`)
+const run=(q,...a)=>db.prepare(q).run(...a),one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a)
+const job=id=>one('SELECT * FROM jobs WHERE id=?',id)
+const chunk=2**21, GiB=2**30
+const check=(ok,status=400,message='Dados inválidos')=>{if(!ok)throw Object.assign(Error(message),{status})}
+const media={jpg:'ffd8ff',jpeg:'ffd8ff',png:'89504e470d0a1a0a',webp:'52494646',mp4:'',mov:'',heic:'',heif:'',m4v:''}
+function valid(buf,ext){
+ return media[ext]?buf.toString('hex').startsWith(media[ext])&&(ext!=='webp'||buf.toString('ascii',8,12)==='WEBP'):buf.toString('ascii',4,8)==='ftyp'
+}
+async function hash(id){
+ const h=crypto.createHash('sha256')
+ for await(const buf of fs.createReadStream(file(id)))h.update(buf)
+ return h.digest('hex')
+}
+const busy=new Set()
+async function finish(j){
+ if(busy.has(j.id))return
+ busy.add(j.id)
+ try{
+ const digest=await hash(j.id)
+ const prior=one('SELECT id FROM jobs WHERE digest=?',digest)
+ if(prior){
+ run("UPDATE jobs SET state='duplicado',note=? WHERE id=?",prior.id,j.id)
+ fs.rmSync(file(j.id),{force:true})
+ }else run("UPDATE jobs SET state='fila',digest=? WHERE id=?",digest,j.id)
+ }finally{busy.delete(j.id)}
+}
+function clean(){
+ run("UPDATE jobs SET state='expirado' WHERE state='recebendo' AND off<size AND updated<?",now()-86400)
+ for(const j of all("SELECT id FROM jobs WHERE state IN ('confirmado','expirado','duplicado') AND note!='limpo'")){
+ fs.rmSync(file(j.id),{force:true})
+ if(job(j.id).state==='duplicado')run("UPDATE jobs SET note='limpo',state='cópia' WHERE id=?",j.id)
+ else run("UPDATE jobs SET note='limpo' WHERE id=?",j.id)
+ }
+}
+run("UPDATE jobs SET state='revisar',note='Interrupção durante o envio' WHERE state='enviando'")
+for(const j of all("SELECT * FROM jobs WHERE state='recebendo' AND off=size"))await finish(j)
+clean()
+const cli=env.PH_CLI||'gotohp-cli', execute=promisify(execFile)
+let enabled=false,working=false
+if(env.PH_BACKUP==='1'){
+ try{const r=await execute(cli,['upload','--help'])
+ if(!/threads/.test(r.stdout+r.stderr))throw Error()
+ enabled=true
+ }catch{console.error('CLI incompatível ou ausente. Fila pausada.')}
+}
+async function work(){
+ if(working||!enabled)return
+ const j=one("SELECT * FROM jobs WHERE state='fila' AND due<=? ORDER BY rowid LIMIT 1",now())
+ if(!j)return
+ working=true
+ run("UPDATE jobs SET state='enviando',tries=tries+1 WHERE id=?",j.id)
+ try{
+ if(await hash(j.id)!==j.digest)throw Error('integridade')
+ await execute(cli,['upload',file(j.id),'--threads','1'],{timeout:3600000,maxBuffer:16*1024*1024})
+ run("UPDATE jobs SET state='revisar',note='CLI retornou 0. Confira no Google Fotos.' WHERE id=?",j.id)
+ }catch(e){
+ const again=j.tries<4&&Number.isInteger(e.code)
+ run('UPDATE jobs SET state=?,note=?,due=? WHERE id=?',again?'fila':'falha',e.message==='integridade'?'Integridade divergente':'Falha no CLI '+(e.code||'ou interrupção'),now()+Number(env.PH_DELAY||30)*2**j.tries,j.id)
+ }finally{working=false}
+}
+setInterval(()=>work().catch(console.error),1000)
+setInterval(clean,60000)
+const sessions=new Map(), failures=[]
+const front=Number(env.PORT||8787),admin=Number(env.ADMIN_PORT||8788)
+function serve(privatePort,port){
+ const server=http.createServer(async(req,res)=>{
+ res.setTimeout(90000,()=>res.destroy())
+ res.setHeader('Cache-Control','no-store')
+ res.setHeader('Referrer-Policy','no-referrer')
+ res.setHeader('X-Content-Type-Options','nosniff')
+ res.setHeader('Content-Security-Policy',"default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+ const send=(data,status=200,type='application/json')=>{
+ res.writeHead(status,{'Content-Type':type+'; charset=utf-8'})
+ res.end(type==='application/json'?JSON.stringify(data):data)}
+ try{
+ const u=req.url
+ if(privatePort)check(req.headers.host==='127.0.0.1:'+port,403)
+ if(req.method==='GET'){
+ const asset={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}[u]
+ check(typeof asset==='string',404)
+ return send(fs.readFileSync(new URL(asset,import.meta.url),'utf8').replace('MODE_HERE',privatePort?'admin':'portal'),200,asset.endsWith('js')?'text/javascript':asset.endsWith('css')?'text/css':'text/html')
+ }
+ check(req.method==='POST'&&req.headers['x-ph']==='1',403)
+ const len=Number(req.headers['content-length'])
+ check(Number.isSafeInteger(len)&&len>=0&&len<=(u==='/part'?chunk:8192),413)
+ let link
+ if(!privatePort){
+ link=one('SELECT * FROM links WHERE id=? AND active=1 AND expires>?',req.headers['x-link']||'',now())
+ check(link,403,'Link inválido, expirado ou revogado')
+ }
+ const chunks=[]
+ for await(const bytes of req)chunks.push(bytes)
+ const raw=Buffer.concat(chunks)
+ check(raw.length===len)
+ const b=u==='/part'?{}:JSON.parse(raw.toString())
+ if(privatePort){
+ const sid=req.headers.authorization||''
+ if(u==='/login'){
+ while(failures.length&&failures[0]<now()-300)failures.shift()
+ check(failures.length<8,429,'Aguarde cinco minutos')
+ failures.push(now())
+ check(typeof b.password==='string'&&crypto.timingSafeEqual(pass(b.password),secret),401,'Senha incorreta')
+ failures.pop()
+ const key=token();sessions.set(key,now()+28800);return send({key})
+ }
+ check(sessions.get(sid)>now(),401,'Entre novamente')
+ if(u==='/logout'){sessions.delete(sid);return send({})}
+ if(u==='/create'){
+ check(typeof b.title==='string'&&b.title.trim()&&b.title.length<=80&&Number.isInteger(b.days)&&b.days>0&&b.days<=365&&Number.isInteger(b.gb)&&b.gb>0&&b.gb<=100)
+ run('INSERT INTO links(id,title,expires,cap) VALUES(?,?,?,?)',token(),b.title,now()+86400*b.days,b.gb*GiB)
+ }else if(u==='/revoke')run('UPDATE links SET active=0 WHERE id=?',b.id)
+ else if(u==='/retry')run("UPDATE jobs SET state='fila',tries=0,due=0,note='' WHERE id=? AND state IN ('falha','revisar')",b.id)
+ else if(u==='/confirm'){
+ check(job(b.id)?.state==='revisar',409)
+ run("UPDATE jobs SET state='confirmado',note='' WHERE id=?",b.id);clean()
+ }else check(u==='/dashboard',404)
+ return send({enabled,base:env.PH_URL||'http://127.0.0.1:'+front,links:all('SELECT * FROM links ORDER BY rowid DESC'),jobs:all('SELECT id,name,size,state,tries,note,link FROM jobs ORDER BY rowid DESC LIMIT 200 OFFSET ?',Math.max(0,Number(b.page)||0)*200),counts:all('SELECT state,count(*) n FROM jobs GROUP BY state')})
+ }
+ if(u==='/info')return send({title:link.title,chunk})
+ if(u==='/start'){
+ const ext=String(b.name).toLowerCase().split('.').pop()
+ check(typeof b.name==='string'&&b.name.length<=240&&Object.hasOwn(media,ext)&&Number.isSafeInteger(b.size)&&b.size>=12&&b.size<=4*GiB,400,'Formato ou tamanho inválido')
+ const usage=one("SELECT count(*) n,coalesce(sum(size),0) total FROM jobs WHERE link=? AND state!='expirado'",link.id)
+ const stat=fs.statfsSync(root)
+ const reserved=one("SELECT coalesce(sum(size-off),0) n FROM jobs WHERE state='recebendo'").n
+ check(usage.n<3000&&usage.total+b.size<=link.cap&&stat.bavail*stat.bsize-reserved-b.size>512*2**20,507,'Limite do convite ou espaço insuficiente')
+ const id=token()+'.'+ext
+ run('INSERT INTO jobs(id,link,name,size,updated) VALUES(?,?,?,?,?)',id,link.id,b.name,b.size,now())
+ return send({id,off:0})
+ }
+ const j=job(req.headers['x-id']||'')
+ check(j&&j.link===link.id,404,'Envio inexistente')
+ if(u==='/part'){
+ check(link.expires>now()&&one('SELECT active FROM links WHERE id=?',link.id).active,403)
+ check(j.state==='recebendo'&&!busy.has(j.id)&&Number(req.headers['x-offset'])===j.off&&len===Math.min(chunk,j.size-j.off)&&len>0,409,'Parte fora de ordem')
+ if(!j.off&&!valid(raw,j.id.split('.')[1])){
+ run("UPDATE jobs SET state='expirado' WHERE id=?",j.id)
+ check(false,415,'Conteúdo incompatível com a extensão')
+ }
+ const fd=fs.openSync(file(j.id),j.off?'r+':'w')
+ try{check(fs.fstatSync(fd).size>=j.off,409);fs.ftruncateSync(fd,j.off)
+ check(fs.writeSync(fd,raw,0,len,j.off)===len,500);fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
+ run('UPDATE jobs SET off=off+?,updated=? WHERE id=?',len,now(),j.id)
+ }else check(u==='/status',404)
+ const fresh=job(j.id)
+ if(fresh.off===fresh.size&&fresh.state==='recebendo')await finish(fresh)
+ const current=job(j.id)
+ return send({off:current.off,expired:current.state==='expirado'})
+ }catch(e){if(!e.status&&!(e instanceof SyntaxError))console.error(e.code||e.name)
+ send({error:e.status?e.message:'Falha ao processar solicitação'},e.status||(e instanceof SyntaxError?400:500))}
+ })
+ server.maxConnections=16
+ server.listen(port,'127.0.0.1',()=>console.log(privatePort?'Painel':'Portal','http://127.0.0.1:'+port))
+}
+serve(false,front);serve(true,admin)

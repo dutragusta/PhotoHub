@@ -1,0 +1,13 @@
+<!doctype html><html lang="pt-BR" data-mode="MODE_HERE"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PhotoHub</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body><header><strong><i>✳</i> PhotoHub</strong><span id="mode"></span></header><main>
+<section id="portal" hidden><small>CONVITE PARA ENVIAR</small><h1 id="event"></h1>
+<p>Escolha fotos e vídeos para compartilhar com quem criou este link. Os arquivos serão enviados à conta Google Fotos do responsável.</p>
+<div id="drop"><b>↑</b><h2>Fotos e vídeos</h2><p>JPG, PNG, WebP, HEIC, HEIF, MP4, M4V e MOV<br>Até 4 GiB por arquivo</p>
+<label class="btn">Selecionar arquivos<input type="file" multiple accept="image/*,video/*" id="files"></label></div>
+<div id="uploads" aria-live="polite"></div><p>Depois de uma interrupção, selecione os mesmos arquivos para retomar. Mantenha esta página aberta até o recebimento.</p></section>
+<form hidden id="login"><small>ACESSO LOCAL</small><h1>Seu painel</h1><label>Senha<input id="pass" type="password" required autocomplete="current-password"></label><button>Entrar</button></form>
+<section hidden id="panel"><div class="line"><h1>Visão geral</h1><button class="soft" id="logout">Sair</button></div>
+<p id="service"></p><div id="stats"></div><h2>Links de envio</h2>
+<form id="create"><label>Nome do evento<input id="title" placeholder="Natal em família" maxlength="80" required></label><label>Dias<input type="number" id="days" min="1" max="365" value="7" required></label><label>GiB<input type="number" id="gb" min="1" max="100" value="5" required></label><button>Criar link</button></form>
+<div id="links"></div><h2>Recebimentos</h2><div id="jobs"></div><div class="line"><button id="prev" class="soft">Anterior</button><button id="next" class="soft">Próxima</button></div></section>
+<p id="error" role="alert"></p></main></body></html>
