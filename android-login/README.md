@@ -64,7 +64,8 @@ bash cli.sh upload "$HOME/.photohub/teste.jpg" -t 1
 
 Versão `1.1-proto` (versionCode 2): prova de conceito para rodar o PhotoHub
 sem Termux. O `gotohp-cli` v0.11.1 é compilado para Android arm64
-(`GOOS=android GOARCH=arm64 CGO_ENABLED=0`) e empacotado no APK como
+(`GOOS=android GOARCH=arm64 CGO_ENABLED=1`, com o clang do Android NDK —
+ver a correção de DNS na fase 1.3 abaixo) e empacotado no APK como
 `lib/arm64-v8a/libgotohp.so` — o `.so` é na verdade o executável Go, técnica
 padrão para o Android extrair o binário para `nativeLibraryDir`, onde o app
 pode executá-lo (`extractNativeLibs=true`, lib sem compressão no APK).
@@ -72,8 +73,9 @@ pode executá-lo (`extractNativeLibs=true`, lib sem compressão no APK).
 Compilar:
 
 ```bash
-bash build-gotohp.sh   # baixa o Go de go.dev se preciso, clona o gotohp
-                       # na tag fixa e gera jniLibs/arm64-v8a/libgotohp.so
+bash build-gotohp.sh   # baixa Go (go.dev) e Android NDK (dl.google.com) se
+                       # preciso, clona o gotohp na tag fixa, compila com cgo
+                       # e gera jniLibs/arm64-v8a/libgotohp.so
 bash build-apk.sh      # empacota o libgotohp.so se ele existir
 # ou: GOTOHHP_BIN=/caminho/gotohp-cli bash build-apk.sh
 ```
@@ -132,3 +134,31 @@ reais funcionam só com o APK, sem Termux/proot/Debian — incluindo rede/DNS
 do binário Go no Android. O que ainda **não** prova: servidor/portal de
 convidados dentro do app, fila em segundo plano, boot automático e túnel
 para acesso externo. O fluxo Termux existente continua intacto.
+
+### Fase 1.3: correção do DNS (`1.3-proto`, versionCode 4)
+
+No teste da fase 2 no Moto G9 Play, o login standalone capturou o token,
+mas o gotohp embutido falhou ao trocá-lo com o Google:
+
+```
+Error: signing in with oauth_token: contact Google authentication:
+Post "https://android.clients.google.com/auth": dial tcp: lookup
+android.clients.google.com on [::1]:53: read udp ...: connection refused
+```
+
+Causa: o binário era compilado com `CGO_ENABLED=0`, então o resolver DNS
+puro do Go tentava ler `/etc/resolv.conf` — que não existe no Android — e
+caía para o padrão `[::1]:53`, onde não há servidor DNS.
+
+Correção: compilar com `CGO_ENABLED=1` usando o clang do Android NDK
+(`aarch64-linux-android26-clang`, NDK r27d). Com cgo, o pacote `net` do Go
+prefere no Android o resolver do sistema (`getaddrinfo` da bionic, que fala
+com o netd), então o DNS passa a ser o da rede do aparelho — sem patch no
+gotohp e sem DNS público fixo no código. O `build-gotohp.sh` baixa o NDK de
+dl.google.com com SHA-1 conferido e guarda cache em
+`~/workspace/android-toolchain/ndk`.
+
+Roteiro: instale o APK `1.3-proto` por cima do atual e repita o roteiro da
+fase 2 (login standalone → foto de teste → conferir o álbum **PhotoHub
+Standalone** no Google Fotos). O token do teste anterior já foi consumido/
+expirou; é só entrar de novo.
