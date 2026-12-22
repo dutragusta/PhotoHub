@@ -18,10 +18,10 @@ test('PhotoHub HTTP + SQLite',async t=>{
  if(a[0]!=='upload')process.exit(3)
  fs.appendFileSync(process.env.PH_HOME+'/cli-args.log',JSON.stringify(a)+String.fromCharCode(10))
  const paths=a.slice(1).filter(x=>x.startsWith('/'))
- if(!a.includes('--threads')||!a.includes('--no-tui')||!a.includes('--album')||paths.some(x=>!fs.existsSync(x)))process.exit(3)
+ if(!a.includes('--threads')||!a.includes('--no-tui')||paths.some(x=>!fs.existsSync(x)))process.exit(3)
  const f=process.env.PH_HOME+'/attempt'
  if(!fs.existsSync(f)){fs.writeFileSync(f,'1');process.exit(1)}
- const album=a[a.indexOf('--album')+1]
+ const album=a.includes('--album')?a[a.indexOf('--album')+1]:null
  const base=x=>x.split('/').pop()
  const results=a.includes('--pair-live-photos')
   ?[{path:paths[0],paths,success:true,mediaKey:'live-key'}]
@@ -29,7 +29,8 @@ test('PhotoHub HTTP + SQLite',async t=>{
     ?{path:x,success:false,skipped:true,skipCode:'remote-duplicate'}
     :{path:x,success:true,mediaKey:'key-'+base(x)})
  console.log('progresso do upload...')
- console.log(JSON.stringify({total:results.length,succeeded:results.filter(r=>r.success).length,failed:0,skipped:results.filter(r=>r.skipped).length,results,album:album==='ErroAlbum'?{name:album,error:'album access denied'}:{name:album,itemsAdded:results.length,albumKeys:['album-key']}}))
+ const albumJson=!album?undefined:(album==='ErroAlbum'||album==='AF1QipApagado')?{name:album,error:'album access denied'}:{name:album,itemsAdded:results.length,albumKeys:[album.startsWith('AF1Qip')?album:'AF1Qip'+album.replace(/\W/g,'')]}
+ console.log(JSON.stringify({total:results.length,succeeded:results.filter(r=>r.success).length,failed:0,skipped:results.filter(r=>r.skipped).length,results,...(albumJson?{album:albumJson}:{})}))
  `,{mode:0o700})
  execFileSync(process.execPath,['server.mjs','password'],{env,input:password+'\n'})
  let child,key='',link='',id=''
@@ -52,7 +53,7 @@ test('PhotoHub HTTP + SQLite',async t=>{
  await t.test('autenticação, isolamento e convite',async()=>{
  await call('@dashboard',{},401);await call('@login',{password:'x'},401);await login()
  await call('@create',{title:'X',album:'AUTO',days:2,gb:1},400)
- const created=await call('@create',{title:'Viagem',days:2,gb:1})
+ const created=await call('@create',{title:'Viagem',album:'Viagem',days:2,gb:1})
  link=created.links[0].id;assert.equal(created.links[0].album,'Viagem')
  await call('dashboard',{},404)
  const info=await call('info');assert.equal(info.title,'Viagem');assert.equal(info.album,'Viagem')
@@ -77,6 +78,7 @@ test('PhotoHub HTTP + SQLite',async t=>{
  const calls=fs.readFileSync(root+'/cli-args.log','utf8').trim().split('\n').map(JSON.parse)
  const last=calls.at(-1)
  assert.equal(last[last.indexOf('--album')+1],'Viagem')
+ assert.equal(last[last.indexOf('--threads')+1],'4')
  assert.ok(last.some(x=>x.endsWith('/viagem.jpg')),'nome original preservado: '+last)
  const st=await call('status');assert.equal(st.state,'confirmado');assert.equal(st.album,'Viagem')
  })
@@ -128,6 +130,64 @@ test('PhotoHub HTTP + SQLite',async t=>{
  const calls=fs.readFileSync(root+'/cli-args.log','utf8').trim().split('\n').map(JSON.parse)
  const pair=calls.find(c=>c.includes('--pair-live-photos'))
  assert.ok(pair&&pair.some(x=>x.endsWith('/IMG_1.heic'))&&pair.some(x=>x.endsWith('/IMG_1.mov')),'par no mesmo upload')
+ })
+ await t.test('álbum reutilizado pela key entre links',async()=>{
+ const created=await call('@create',{title:'Outro evento',album:' viagem ',days:2,gb:1})
+ const savedLink=link;link=created.links[0].id
+ const b=Buffer.alloc(64,31);b.set([255,216,255])
+ const j=await sendFile('reuso.jpg',b)
+ assert.equal(j.state,'confirmado')
+ const calls=fs.readFileSync(root+'/cli-args.log','utf8').trim().split('\n').map(JSON.parse)
+ const last=calls.at(-1)
+ assert.equal(last[last.indexOf('--album')+1],'AF1QipViagem','segundo upload usa a key, não o nome')
+ link=savedLink
+ })
+ await t.test('key de álbum apagado limpa e recria pelo nome',async()=>{
+ const db=new DatabaseSync(root+'/hub.sqlite')
+ db.prepare("UPDATE albums SET album_key='AF1QipApagado' WHERE name='viagem'").run();db.close()
+ const b=Buffer.alloc(64,33);b.set([255,216,255])
+ const j=await sendFile('recria.jpg',b)
+ assert.equal(j.state,'confirmado')
+ const calls=fs.readFileSync(root+'/cli-args.log','utf8').trim().split('\n').map(JSON.parse)
+ const albumArgs=calls.map(c=>c.includes('--album')?c[c.indexOf('--album')+1]:null)
+ assert.deepEqual(albumArgs.slice(-2),['AF1QipApagado','Viagem'])
+ })
+ await t.test('evento e álbum vazios: título padrão e sem álbum',async()=>{
+ const created=await call('@create',{title:'',album:'',days:2,gb:1})
+ const savedLink=link;link=created.links[0].id
+ assert.equal(created.links[0].title,'Envio de fotos')
+ assert.equal(created.links[0].album,'')
+ const info=await call('info')
+ assert.equal(info.title,'Envio de fotos');assert.equal(info.album,'')
+ const b=Buffer.alloc(64,35);b.set([255,216,255])
+ const j=await sendFile('biblioteca.jpg',b)
+ assert.equal(j.state,'confirmado');assert.equal(j.note,'salvo no Google Fotos')
+ const calls=fs.readFileSync(root+'/cli-args.log','utf8').trim().split('\n').map(JSON.parse)
+ assert.ok(!calls.at(-1).includes('--album'),'upload sem --album')
+ const st=await call('status');assert.equal(st.album,'')
+ link=savedLink
+ })
+ await t.test('lote do mesmo álbum numa invocação só',async()=>{
+ const created=await call('@create',{title:'Lote',album:'Lote',days:2,gb:1})
+ const savedLink=link;link=created.links[0].id
+ const png=seed=>{const b=Buffer.alloc(64,seed);b.set([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);return b}
+ const jobs=[]
+ for(let i=0;i<3;i++){
+ const content=png(40+i)
+ id=(await call('start',{name:'lote'+i+'.png',size:content.length})).id
+ jobs.push({id,content})
+ }
+ for(const j of jobs){id=j.id;await call('part',j.content)}
+ for(const j of jobs){
+ let done
+ for(let i=0;i<150;i++){done=(await call('@dashboard')).jobs.find(x=>x.id===j.id);if(done.state==='confirmado')break;await wait(100)}
+ assert.equal(done.state,'confirmado')
+ }
+ const calls=fs.readFileSync(root+'/cli-args.log','utf8').trim().split('\n').map(JSON.parse)
+ const lote=calls.filter(c=>c.some(x=>x.includes('/lote')))
+ assert.equal(lote.length,1,'uma invocação para os 3 arquivos')
+ assert.equal(lote[0].filter(x=>x.startsWith('/')).length,3)
+ link=savedLink
  })
  await t.test('dispositivo, cancelamento e reativação',async()=>{
  const b=Buffer.alloc(64,21);b.set([255,216,255])

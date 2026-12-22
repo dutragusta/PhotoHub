@@ -1,6 +1,6 @@
 const $=id=>document.getElementById(id), admin=document.documentElement.dataset.mode==='admin'
 const link=location.hash.slice(1), sleep=ms=>new Promise(r=>setTimeout(r,ms))
-let key=sessionStorage.keyPH||'',page=0,chain=Promise.resolve()
+let key=sessionStorage.keyPH||'',page=0
 function el(tag,text,cls=''){
  const node=document.createElement(tag);node.textContent=text;node.className=cls;return node
 }
@@ -33,7 +33,7 @@ async function dashboard(url='dashboard',args={}){
  for(const l of d.links){
  const active=l.active&&l.expires*1000>Date.now()
  const usage=(l.files||0)+' arquivo(s) · '+fmtBytes(l.used||0)+' de '+(l.cap/2**30)+' GiB'
- const r=row(active?'links':'closedLinks',l.title,'Álbum: '+(l.album||l.title)+' · '+usage+' · '+(active?'até '+new Date(l.expires*1000).toLocaleString('pt-BR'):'Encerrado'))
+ const r=row(active?'links':'closedLinks',l.title,(l.album?'Álbum: '+l.album:'Sem álbum (biblioteca)')+' · '+usage+' · '+(active?'até '+new Date(l.expires*1000).toLocaleString('pt-BR'):'Encerrado'))
  if(active)r.append(button('Copiar link',async()=>{
  const value=d.base+'/#'+l.id
  try{await navigator.clipboard.writeText(value);$('error').textContent='Link copiado'}catch{prompt('Copie o link',value)}
@@ -143,7 +143,10 @@ async function cancelUpload(card){
  }
 }
 function finalMessage(st){
- if(st.state==='confirmado')return st.note==='já estava no Google Fotos'?'✅ Já estava salvo — pode apagar do celular':'✅ Salvo no álbum '+(st.album||'')+' — pode apagar do celular'
+ if(st.state==='confirmado'){
+ if(st.note==='já estava no Google Fotos')return '✅ Já estava salvo — pode apagar do celular'
+ return st.album?'✅ Salvo no álbum '+st.album+' — pode apagar do celular':'✅ Salvo no Google Fotos — pode apagar do celular'
+ }
  if(st.state==='cópia'||st.state==='duplicado')return '✅ Já estava salvo — pode apagar do celular'
  if(st.state==='falha'||st.state==='revisar'||st.state==='expirado')return '⚠️ Ainda não confirmado no Google Fotos — não apague do celular ainda.'
  return null
@@ -227,19 +230,33 @@ async function upload(f,chunk,card){
  bar.value=off
  }
  localStorage.removeItem(cache);bar.value=f.size;status.textContent='Recebido pelo PhotoHub · salvando no Google Fotos…'
- await confirmSaved(card)
+ confirmSaved(card).catch(()=>{}) // não segura a vaga: próximo arquivo já sobe
  }catch(e){
  if(e.cancelled||card.cancelled){status.textContent='Cancelado — o arquivo não foi salvo.';card.cancel.hidden=true;return}
  status.textContent=e.message
  card.row.append(button('Tentar novamente',()=>{if(card.row.remove)card.row.remove();enqueue([f],chunk)}))
  }
 }
+// Até 3 arquivos subindo ao mesmo tempo (chunks sequenciais por arquivo);
+// a confirmação no Google Fotos roda fora da fila e não segura vaga.
+const pendingUploads=[]
+let activeUploads=0
+function pumpUploads(){
+ while(activeUploads<3&&pendingUploads.length){
+ const next=pendingUploads.shift()
+ activeUploads++
+ upload(next.file,next.chunk,next.card).catch(()=>{}).finally(()=>{
+ activeUploads--;pumpUploads()
+ })
+ }
+}
 function enqueue(files,chunk){
  for(const f of files){
  const card=uploadCard(f.name,f.size)
  card.status.textContent='Na fila…'
- chain=chain.then(()=>upload(f,chunk,card))
+ pendingUploads.push({file:f,chunk,card})
  }
+ pumpUploads()
 }
 function restoreUploads(){
  for(const entry of savedUploads()){
@@ -266,7 +283,10 @@ if(admin){
 }else{
  $('mode').textContent='Envio de arquivos'
  api('info').then(({title,album,chunk})=>{
- $('portal').hidden=false;$('event').textContent=title;$('album').textContent='As fotos vão para o álbum “'+(album||title)+'” no Google Fotos.'
+ $('portal').hidden=false;$('event').textContent=title
+ $('album').textContent=album?'As fotos vão para o álbum “'+album+'” no Google Fotos.':'As fotos vão para a biblioteca do Google Fotos do responsável.'
+ const tip=$('liveTip')
+ if(tip&&/iPhone|iPad/.test(globalThis.navigator?.userAgent||''))tip.hidden=false
  for(const id of ['gallery','files']){
  const input=$(id)
  if(input)input.onchange=e=>{enqueue(e.target.files,chunk);e.target.value=''}

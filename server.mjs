@@ -28,11 +28,22 @@ CREATE TABLE IF NOT EXISTS links(id TEXT PRIMARY KEY,title TEXT,expires INTEGER,
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,link TEXT,name TEXT,size INTEGER,off INTEGER DEFAULT 0,state TEXT DEFAULT 'recebendo',updated INTEGER,digest TEXT,tries INTEGER DEFAULT 0,due INTEGER DEFAULT 0,note TEXT DEFAULT '');
 CREATE UNIQUE INDEX IF NOT EXISTS dedup ON jobs(digest) WHERE digest IS NOT NULL;
 CREATE INDEX IF NOT EXISTS queue ON jobs(state,due);
-CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,name TEXT,nickname TEXT DEFAULT '',updated INTEGER);`)
+CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,name TEXT,nickname TEXT DEFAULT '',updated INTEGER);
+CREATE TABLE IF NOT EXISTS albums(name TEXT PRIMARY KEY,album_key TEXT,created INTEGER);`)
 const run=(q,...a)=>db.prepare(q).run(...a),one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a)
+let albumColumnNew=false
 for(const [table,col] of [['links','album'],['jobs','mediakey'],['jobs','device_id'],['jobs','device_name']])
- if(!all(`PRAGMA table_info(${table})`).some(c=>c.name===col))db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} TEXT`)
-run("UPDATE links SET album=title WHERE album IS NULL OR album=''")
+ if(!all(`PRAGMA table_info(${table})`).some(c=>c.name===col)){db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} TEXT`);if(table==='links')albumColumnNew=true}
+// Só na migração antiga (coluna recém-criada) o álbum herdava o título.
+// Hoje álbum vazio significa "sem álbum" (biblioteca), então não preencher.
+if(albumColumnNew)run("UPDATE links SET album=title WHERE album IS NULL")
+run("UPDATE links SET album='' WHERE album IS NULL")
+const albumNorm=name=>String(name||'').trim().replace(/\s+/g,' ').toLowerCase()
+const albumKeyFor=name=>one('SELECT album_key FROM albums WHERE name=?',albumNorm(name))?.album_key||null
+function saveAlbumKey(name,key){
+ if(name&&typeof key==='string'&&key.startsWith('AF1Qip'))
+ run('INSERT INTO albums(name,album_key,created) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET album_key=excluded.album_key',albumNorm(name),key,now())
+}
 const job=id=>one('SELECT * FROM jobs WHERE id=?',id)
 const chunk=2**21, GiB=2**30
 const check=(ok,status=400,message='Dados inválidos')=>{if(!ok)throw Object.assign(Error(message),{status})}
@@ -142,17 +153,60 @@ function safeName(name){
  const base=path.basename(String(name)).replace(/[\0-\x1f/\\]/g,'_').trim()
  return base&&base!=='.'&&base!=='..'?base:'arquivo'
 }
+const threads=Math.max(1,Math.min(16,Number(env.PH_THREADS||4)||4))
+const batchMax=Math.max(1,Number(env.PH_BATCH_MAX||20)||20)
+const batchWaitMs=Math.max(0,Number(env.PH_BATCH_WAIT_MS??5000)||0)
+const albumOfJob=j=>{const l=one('SELECT album FROM links WHERE id=?',j.link);return (l?.album||'').trim()}
+async function collectBatch(first){
+ const album=albumOfJob(first),norm=albumNorm(album)
+ const batch=[first],seen=new Set([first.id])
+ const claim=j=>{if(seen.has(j.id)||batch.length>=batchMax)return false
+ seen.add(j.id);batch.push(j);return true}
+ const partner=pairable(first.name)?pairOf(first,['fila']):null
+ if(partner)claim(partner)
+ const gather=()=>{
+ for(const j of all("SELECT * FROM jobs WHERE state='fila' AND due<=? ORDER BY rowid LIMIT 100",now())){
+ if(batch.length>=batchMax)break
+ if(seen.has(j.id))continue
+ if(albumNorm(albumOfJob(j))!==norm)continue
+ claim(j)
+ const p2=pairable(j.name)?pairOf(j,['fila']):null
+ if(p2)claim(p2)
+ }
+ }
+ gather()
+ // Janela curta de coleta: só espera se ainda há arquivos chegando que
+ // podem entrar no mesmo lote; arquivo sozinho não paga o atraso.
+ const deadline=Date.now()+batchWaitMs
+ while(batch.length<batchMax&&Date.now()<deadline&&
+ one("SELECT count(*) n FROM jobs WHERE state='recebendo'").n>0){
+ await new Promise(r=>setTimeout(r,250));gather()
+ }
+ return {batch,album}
+}
 async function work(){
  if(working||!enabled)return
  const first=one("SELECT * FROM jobs WHERE state='fila' AND due<=? ORDER BY rowid LIMIT 1",now())
  if(!first)return
- const partner=pairable(first.name)?pairOf(first,['fila']):null
- const batch=partner?[first,partner]:[first]
  working=true
  const stage=file('.upload-'+token())
+ let batch=[]
  try{
+ const collected=await collectBatch(first)
+ batch=collected.batch
+ const album=collected.album
+ // Reconfere estado (cancelamento pode ter removido job da fila).
+ batch=batch.filter(j=>job(j.id)?.state==='fila')
+ if(!batch.length)return
  for(const j of batch)run("UPDATE jobs SET state='enviando',tries=tries+1 WHERE id=?",j.id)
- for(const j of batch)if(await hash(j.id)!==j.digest)throw Object.assign(Error('integridade'),{jobId:j.id})
+ const ready=[]
+ for(const j of batch){
+ if(await hash(j.id)!==j.digest){
+ run("UPDATE jobs SET state='falha',note='Integridade divergente' WHERE id=?",j.id)
+ }else ready.push(j)
+ }
+ batch=ready
+ if(!batch.length)return
  fs.mkdirSync(stage,{mode:0o700})
  const paths=batch.map(j=>{
  let dest=path.join(stage,safeName(j.name)),n=1
@@ -160,25 +214,38 @@ async function work(){
  try{fs.linkSync(file(j.id),dest)}catch{fs.copyFileSync(file(j.id),dest)}
  return dest
  })
- const link=one('SELECT * FROM links WHERE id=?',first.link)
- const album=(link?.album||link?.title||'PhotoHub')
- const args=['upload',...paths,'--threads','1','--no-tui','--album',album,...(partner?['--pair-live-photos']:[])]
+ const hasPair=batch.some(j=>pairable(j.name)&&batch.some(o=>o.id!==j.id&&o.link===j.link&&stemOf(o.name)===stemOf(j.name)&&pairVideo.has(extOf(o.name))!==pairVideo.has(extOf(j.name))))
+ // --album com NOME sempre cria álbum novo no gotohp; reutilizar exige a
+ // album key (AF1Qip...) devolvida no JSON da primeira vez.
+ const storedKey=album?albumKeyFor(album):null
+ const runCli=async albumArg=>{
+ const args=['upload',...paths,'--threads',String(threads),'--no-tui',
+ ...(albumArg?['--album',albumArg]:[]),...(hasPair?['--pair-live-photos']:[])]
  let stdout='',cliError=null
  try{stdout=(await execute(cliParts[0],cliArgs(args),{timeout:3600000,maxBuffer:16*1024*1024})).stdout}
  catch(e){cliError=e;stdout=e.stdout||''}
- const summary=parseSummary(stdout)
+ return {summary:parseSummary(stdout),cliError}
+ }
+ let {summary,cliError}=await runCli(album?storedKey||album:null)
+ if(album&&storedKey&&(cliError||summary?.album?.error)){
+ // Key pode apontar para álbum apagado no Google: limpa e tenta uma vez
+ // pelo nome, que cria um álbum novo e devolve a key nova.
+ run('DELETE FROM albums WHERE name=?',albumNorm(album))
+ ;({summary,cliError}=await runCli(album))
+ }
  if(!summary){
  if(cliError)throw cliError
  for(const j of batch)run("UPDATE jobs SET state='revisar',note='CLI retornou 0 sem confirmação. Confira no Google Fotos.' WHERE id=?",j.id)
  return
  }
+ if(album&&!summary.album?.error)saveAlbumKey(album,summary.album?.albumKeys?.[0])
  const resultFor=j=>summary.results.find(r=>(r.paths||[r.path]).some(p=>path.basename(p||'')===path.basename(paths[batch.indexOf(j)])))
  for(const j of batch){
  const r=resultFor(j)
  if(summary.album?.error){
  run("UPDATE jobs SET state='revisar',note=?,mediakey=? WHERE id=?",'Enviado, mas o álbum falhou: confira no Google Fotos',r?.mediaKey||null,j.id)
  }else if(r?.success&&r.mediaKey){
- run("UPDATE jobs SET state='confirmado',note='salvo no álbum',mediakey=? WHERE id=?",r.mediaKey,j.id)
+ run("UPDATE jobs SET state='confirmado',note=?,mediakey=? WHERE id=?",album?'salvo no álbum':'salvo no Google Fotos',r.mediaKey,j.id)
  }else if(r?.skipped&&r.skipCode==='remote-duplicate'){
  run("UPDATE jobs SET state='confirmado',note='já estava no Google Fotos',mediakey=? WHERE id=?",r.mediaKey||null,j.id)
  }else{
@@ -189,9 +256,9 @@ async function work(){
  clean()
  }catch(e){
  for(const j of batch){
- if(job(j.id).state!=='enviando')continue
+ if(job(j.id)?.state!=='enviando')continue
  const again=j.tries<4&&Number.isInteger(e.code)
- run('UPDATE jobs SET state=?,note=?,due=? WHERE id=?',again?'fila':'falha',e.message==='integridade'?'Integridade divergente':'Falha no CLI '+(e.code||'ou interrupção'),now()+Number(env.PH_DELAY||30)*2**j.tries,j.id)
+ run('UPDATE jobs SET state=?,note=?,due=? WHERE id=?',again?'fila':'falha','Falha no CLI '+(e.code||'ou interrupção'),now()+Number(env.PH_DELAY||30)*2**j.tries,j.id)
  }
  }finally{fs.rmSync(stage,{recursive:true,force:true});working=false}
 }
@@ -243,9 +310,11 @@ function serve(privatePort,port){
  check(sessions.get(sid)>now(),401,'Entre novamente')
  if(u==='/logout'){sessions.delete(sid);return send({})}
  if(u==='/create'){
- const album=typeof b.album==='string'&&b.album.trim()?b.album.trim():(typeof b.title==='string'?b.title.trim():'')
- check(typeof b.title==='string'&&b.title.trim()&&b.title.length<=80&&album.length<=80&&!/^auto$/i.test(album)&&Number.isInteger(b.days)&&b.days>0&&b.days<=365&&Number.isInteger(b.gb)&&b.gb>0&&b.gb<=100)
- run('INSERT INTO links(id,title,album,expires,cap) VALUES(?,?,?,?,?)',token(),b.title.trim(),album,now()+86400*b.days,b.gb*GiB)
+ // Evento vazio ganha título padrão; álbum vazio = sem álbum (biblioteca).
+ const title=typeof b.title==='string'&&b.title.trim()?b.title.trim():'Envio de fotos'
+ const album=typeof b.album==='string'?b.album.trim():''
+ check(title.length<=80&&album.length<=80&&!/^auto$/i.test(album)&&Number.isInteger(b.days)&&b.days>0&&b.days<=365&&Number.isInteger(b.gb)&&b.gb>0&&b.gb<=100)
+ run('INSERT INTO links(id,title,album,expires,cap) VALUES(?,?,?,?,?)',token(),title,album,now()+86400*b.days,b.gb*GiB)
  }else if(u==='/revoke')run('UPDATE links SET active=0 WHERE id=?',b.id)
  else if(u==='/reactivate'){
  const l=one('SELECT * FROM links WHERE id=?',b.id);check(l,404,'Link inexistente')
@@ -279,7 +348,7 @@ function serve(privatePort,port){
  }else check(u==='/dashboard',404)
  return send({enabled,base:env.PH_URL||'http://127.0.0.1:'+front,links:all(`SELECT links.*,(SELECT count(*) FROM jobs WHERE jobs.link=links.id AND jobs.state!='expirado') files,(SELECT coalesce(sum(size),0) FROM jobs WHERE jobs.link=links.id AND jobs.state!='expirado') used FROM links ORDER BY rowid DESC`),jobs:all('SELECT id,name,size,off,state,tries,note,link,mediakey,device_id,device_name FROM jobs ORDER BY rowid DESC LIMIT 200 OFFSET ?',Math.max(0,Number(b.page)||0)*200),devices:all('SELECT * FROM devices'),counts:all('SELECT state,count(*) n FROM jobs GROUP BY state')})
  }
- if(u==='/info')return send({title:link.title,album:link.album||link.title,chunk})
+ if(u==='/info')return send({title:link.title,album:link.album||'',chunk})
  if(u==='/start'){
  const ext=extOf(b.name)
  check(typeof b.name==='string'&&b.name.length<=240&&media.has(ext)&&Number.isSafeInteger(b.size)&&b.size>=12&&b.size<=4*GiB,400,'Formato ou tamanho inválido')
@@ -316,7 +385,7 @@ function serve(privatePort,port){
  const fresh=job(j.id)
  if(fresh.off===fresh.size&&fresh.state==='recebendo')await finish(fresh)
  const current=job(j.id)
- return send({off:current.off,size:current.size,expired:current.state==='expirado',state:current.state,name:current.name,note:current.note,album:link.album||link.title})
+ return send({off:current.off,size:current.size,expired:current.state==='expirado',state:current.state,name:current.name,note:current.note,album:link.album||''})
  }catch(e){if(!e.status&&!(e instanceof SyntaxError))console.error(e.code||e.name)
  send({error:e.status?e.message:'Falha ao processar solicitação'},e.status||(e instanceof SyntaxError?400:500))}
  })

@@ -2,7 +2,7 @@
 
 Portal de recebimento privado por convite. O Node.js roda no Termux e usa SQLite integrado. O adaptador chama o gotohp-cli em Debian ARM64 via PRoot, que executa programas Linux no Android sem root. O pacote contém o código do PhotoHub. O CLI é um projeto independente baixado e compilado no aparelho.
 
-## Modo standalone: tudo no APK, sem Termux (2.1)
+## Modo standalone: tudo no APK, sem Termux (2.2)
 
 A partir da versão 2.0, o app Android (`android-login/`) também roda o
 PhotoHub inteiro sozinho, sem Termux/proot/Debian: portal de convidados,
@@ -13,7 +13,7 @@ são separados.
 
 Uso rápido:
 
-1. Instale o APK 2.1 no aparelho servidor (ex.: Moto G9 Play), abra o app e
+1. Instale o APK 2.2 no aparelho servidor (ex.: Moto G9 Play), abra o app e
    toque em **Entrar com Google (standalone)** para conectar a conta dedicada.
 2. Toque em **Ligar servidor** (notificação fixa "PhotoHub rodando"; o
    aparelho precisa ficar ligado, na tomada e com internet) e aceite a
@@ -25,8 +25,10 @@ Uso rápido:
    aguarde a URL `https://*.trycloudflare.com` (quick tunnel gratuito; a URL
    muda a cada vez que o túnel religa). Sem túnel, os links só abrem na mesma
    rede Wi-Fi, pelo IP local do aparelho.
-4. Em **Novo link de envio**, informe título, álbum (vazio = título), dias e
-   GiB, e toque em **Criar link** — ele já sai copiado e o app mostra o
+4. Em **Novo link de envio**, informe título (vazio = "Envio de fotos"),
+   álbum (vazio = **sem álbum**, as fotos vão para a biblioteca; para o
+   álbum ter o nome do evento, repita o nome), dias e GiB, e toque em
+   **Criar link** — ele já sai copiado e o app mostra o
    **QR code** grande do link para a pessoa apontar a câmera. Compartilhe
    também pelos botões **Copiar link**/**QR code**/**Compartilhar** na lista
    de links (que mostra arquivos recebidos e uso da cota de cada link).
@@ -179,7 +181,11 @@ O painel informa se a ajuda do CLI respondeu. Isso não prova autenticação.
 
 ### Álbum por link e confirmação automática
 
-Cada link de convite tem um **álbum** no Google Fotos (campo no painel; se ficar vazio, usa o nome do evento). O worker envia com `gotohp-cli upload --album "<álbum>"`, que cria o álbum se ele ainda não existir, e preserva o **nome original** do arquivo no upload. A página do convidado mostra em qual álbum as fotos vão cair.
+Cada link de convite pode ter um **álbum** no Google Fotos (campo no painel). Nome do evento vazio vira "Envio de fotos"; **álbum vazio significa sem álbum** — o upload vai sem `--album`, direto para a biblioteca, e a confirmação vira "✅ Salvo no Google Fotos — pode apagar". Para o álbum ter o nome do evento, repita o nome no campo do álbum. O nome do evento, sozinho, **não aparece no Google Fotos**: ele só existe no PhotoHub e na página do convidado (no Google Fotos, o que aparece é o nome do álbum, quando há um).
+
+Detalhe importante do gotohp: `--album "<nome>"` **sempre cria um álbum novo** com aquele nome; reutilizar o mesmo álbum exige passar a **album key** (`AF1Qip...`) que o JSON da primeira vez devolve. O PhotoHub guarda essa key na tabela `albums` (nome normalizado → key) e, nos envios seguintes — inclusive de outros links com o mesmo nome de álbum — chama `--album <key>`. Se a key falhar (ex.: álbum apagado no Google Fotos), ela é limpa e o worker tenta uma vez pelo nome, criando um álbum novo e guardando a key nova. Álbuns duplicados criados antes dessa correção podem ser mesclados manualmente no Google Fotos (selecionar as fotos de um e adicionar ao outro, depois apagar o vazio).
+
+Velocidade: o portal envia **até 3 arquivos em paralelo** (chunks sequenciais por arquivo) e a confirmação não segura a vaga do próximo envio; o worker agrupa os arquivos prontos do mesmo álbum numa **única invocação** do gotohp (janela de coleta de até 5s enquanto ainda há arquivos chegando, até 20 por lote) com `--threads 4` (`PH_THREADS` no modo Termux). Isso corta o custo fixo por arquivo, mas o teto continua sendo a rede: upload da casa, Wi-Fi do Moto G9 e o túnel. Arquivo pareável (Live Photo) ainda espera até 60s pelo par antes de subir sozinho.
 
 O CLI roda com `--no-tui` e devolve um JSON final. Só com prova nesse JSON o PhotoHub confirma sozinho: sucesso com `mediaKey` (ou duplicado remoto) marca o job como `confirmado`, grava a `mediaKey`, apaga a cópia local e a página do convidado mostra **“✅ Salvo no álbum — pode apagar do celular”**. Se o álbum falhar, o JSON não vier ou algo ficar ambíguo, o job vai para `revisar`, a cópia local é mantida e a página avisa para **não apagar ainda**. Falha do CLI continua com as tentativas automáticas.
 

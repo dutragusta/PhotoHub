@@ -380,6 +380,18 @@ final class HubEngine {
         return null;
     }
 
+    // Uploads em paralelo dentro do gotohp e lote por álbum: uma invocação
+    // só para vários arquivos prontos do mesmo álbum corta o custo fixo por
+    // arquivo (processo, autenticação, descoberta de álbum).
+    private static final int UPLOAD_THREADS = 4;
+    private static final int BATCH_MAX = 20;
+    private static final long BATCH_WAIT_MS = 5000;
+
+    private String albumOf(HubDb.Job job) {
+        HubDb.Link link = db.getLink(job.link);
+        return link != null && link.album != null ? link.album.trim() : "";
+    }
+
     private void workOnce() {
         HubDb.Job first = db.firstQueued();
         if (first == null) return;
@@ -387,10 +399,36 @@ final class HubEngine {
         // Sem conta conectada a fila espera, sem queimar tentativas.
         if (activeAccount().isEmpty()) return;
 
-        HubDb.Job partner = pairable(first.name) ? pairOf(first, "fila") : null;
+        String album = albumOf(first);
+        String norm = HubDb.albumNorm(album);
         List<HubDb.Job> batch = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
         batch.add(first);
-        if (partner != null) batch.add(partner);
+        seen.add(first.id);
+        HubDb.Job partner = pairable(first.name) ? pairOf(first, "fila") : null;
+        if (partner != null && seen.add(partner.id)) batch.add(partner);
+        gatherBatch(batch, seen, norm);
+        // Janela curta de coleta: só espera se ainda há arquivos chegando
+        // que podem entrar no lote; arquivo sozinho não paga o atraso.
+        long deadline = System.currentTimeMillis() + BATCH_WAIT_MS;
+        while (batch.size() < BATCH_MAX && System.currentTimeMillis() < deadline
+                && db.receivingCount() > 0) {
+            try {
+                Thread.sleep(250);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            gatherBatch(batch, seen, norm);
+        }
+        // Reconfere estado (cancelamento pode ter removido job da fila).
+        List<HubDb.Job> claimed = new ArrayList<>();
+        for (HubDb.Job job : batch) {
+            HubDb.Job fresh = db.getJob(job.id);
+            if (fresh != null && "fila".equals(fresh.state)) claimed.add(fresh);
+        }
+        batch = claimed;
+        if (batch.isEmpty()) return;
 
         File stage = new File(root, ".upload-" + db.token());
         try {
@@ -400,11 +438,19 @@ final class HubEngine {
                 values.put("tries", job.tries + 1);
                 db.updateJob(job.id, values);
             }
+            List<HubDb.Job> ready = new ArrayList<>();
             for (HubDb.Job job : batch) {
-                if (!sha256(file(job.id)).equals(job.digest)) {
-                    throw new IllegalStateException("integridade");
+                if (sha256(file(job.id)).equals(job.digest)) {
+                    ready.add(job);
+                } else {
+                    ContentValues values = new ContentValues();
+                    values.put("state", "falha");
+                    values.put("note", "Integridade divergente");
+                    db.updateJob(job.id, values);
                 }
             }
+            batch = ready;
+            if (batch.isEmpty()) return;
             if (!stage.mkdirs()) throw new IllegalStateException("staging");
             List<File> paths = new ArrayList<>();
             for (HubDb.Job job : batch) {
@@ -422,20 +468,34 @@ final class HubEngine {
                 }
                 paths.add(dest);
             }
-            HubDb.Link link = db.getLink(first.link);
-            String album = link != null ? link.album : "PhotoHub";
-            List<String> args = new ArrayList<>();
-            args.add("upload");
-            for (File path : paths) args.add(path.getAbsolutePath());
-            args.addAll(Arrays.asList("--threads", "1", "--no-tui", "--album", album));
-            if (partner != null) args.add("--pair-live-photos");
-
-            ExecResult result = execGotohp(args, 3600);
-            JSONObject summary = parseSummary(result.output);
-            if (summary == null) {
-                if (result.exitCode != 0 || result.timedOut) {
-                    throw new CliFailure(result.exitCode);
+            boolean hasPair = false;
+            for (HubDb.Job job : batch) {
+                if (!pairable(job.name)) continue;
+                for (HubDb.Job other : batch) {
+                    if (!other.id.equals(job.id) && other.link.equals(job.link)
+                            && stemOf(other.name).equals(stemOf(job.name))
+                            && PAIR_VIDEO.contains(extOf(other.name))
+                                    != PAIR_VIDEO.contains(extOf(job.name))) {
+                        hasPair = true;
+                    }
                 }
+            }
+            // --album com NOME sempre cria álbum novo no gotohp; reutilizar
+            // exige a album key (AF1Qip...) devolvida no JSON da 1ª vez.
+            // Álbum vazio: sem --album, vai para a biblioteca.
+            String storedKey = album.isEmpty() ? null : db.albumKeyFor(album);
+            UploadOutcome outcome = runUpload(paths,
+                    album.isEmpty() ? null : storedKey != null ? storedKey : album,
+                    hasPair);
+            if (!album.isEmpty() && storedKey != null
+                    && (outcome.cliError || !outcome.albumError.isEmpty())) {
+                // Key pode apontar para álbum apagado no Google: limpa e
+                // tenta uma vez pelo nome (cria novo e devolve key nova).
+                db.deleteAlbumKey(album);
+                outcome = runUpload(paths, album, hasPair);
+            }
+            if (outcome.summary == null) {
+                if (outcome.cliError) throw new CliFailure(outcome.exitCode);
                 for (HubDb.Job job : batch) {
                     ContentValues values = new ContentValues();
                     values.put("state", "revisar");
@@ -445,14 +505,16 @@ final class HubEngine {
                 }
                 return;
             }
-            JSONArray results = summary.optJSONArray("results");
-            JSONObject albumJson = summary.optJSONObject("album");
-            String albumError = albumJson != null ? albumJson.optString("error", "") : "";
+            if (!album.isEmpty() && outcome.albumError.isEmpty()
+                    && outcome.albumKey != null) {
+                db.saveAlbumKey(album, outcome.albumKey);
+            }
+            JSONArray results = outcome.summary.optJSONArray("results");
             for (int i = 0; i < batch.size(); i++) {
                 HubDb.Job job = batch.get(i);
                 JSONObject r = resultFor(results, paths.get(i).getName());
                 ContentValues values = new ContentValues();
-                if (!albumError.isEmpty()) {
+                if (!outcome.albumError.isEmpty()) {
                     values.put("state", "revisar");
                     values.put("note",
                             "Enviado, mas o álbum falhou: confira no Google Fotos");
@@ -462,7 +524,8 @@ final class HubEngine {
                 } else if (r != null && r.optBoolean("success", false)
                         && !r.optString("mediaKey", "").isEmpty()) {
                     values.put("state", "confirmado");
-                    values.put("note", "salvo no álbum");
+                    values.put("note", album.isEmpty()
+                            ? "salvo no Google Fotos" : "salvo no álbum");
                     values.put("mediakey", r.optString("mediaKey"));
                 } else if (r != null && r.optBoolean("skipped", false)
                         && "remote-duplicate".equals(r.optString("skipCode", ""))) {
@@ -484,20 +547,69 @@ final class HubEngine {
             for (HubDb.Job job : batch) {
                 HubDb.Job current = db.getJob(job.id);
                 if (current == null || !"enviando".equals(current.state)) continue;
-                boolean integrity = "integridade".equals(e.getMessage());
                 boolean again = job.tries < 4 && e instanceof CliFailure;
                 ContentValues values = new ContentValues();
                 values.put("state", again ? "fila" : "falha");
-                values.put("note", integrity ? "Integridade divergente"
-                        : "Falha no CLI " + (e instanceof CliFailure
-                                ? String.valueOf(((CliFailure) e).code)
-                                : "ou interrupção"));
+                values.put("note", "Falha no CLI " + (e instanceof CliFailure
+                        ? String.valueOf(((CliFailure) e).code)
+                        : "ou interrupção"));
                 values.put("due", HubDb.now() + RETRY_BASE_SECONDS * (1L << job.tries));
                 db.updateJob(job.id, values);
             }
         } finally {
             deleteRecursively(stage);
         }
+    }
+
+    private void gatherBatch(List<HubDb.Job> batch, Set<String> seen, String norm) {
+        for (HubDb.Job job : db.queuedJobs(100)) {
+            if (batch.size() >= BATCH_MAX) return;
+            if (seen.contains(job.id)) continue;
+            if (!HubDb.albumNorm(albumOf(job)).equals(norm)) continue;
+            seen.add(job.id);
+            batch.add(job);
+            HubDb.Job partner = pairable(job.name) ? pairOf(job, "fila") : null;
+            if (partner != null && batch.size() < BATCH_MAX && seen.add(partner.id)) {
+                batch.add(partner);
+            }
+        }
+    }
+
+    private static final class UploadOutcome {
+        JSONObject summary;
+        boolean cliError;
+        int exitCode;
+        String albumError = "";
+        String albumKey;
+    }
+
+    private UploadOutcome runUpload(List<File> paths, String albumArg, boolean hasPair) {
+        List<String> args = new ArrayList<>();
+        args.add("upload");
+        for (File path : paths) args.add(path.getAbsolutePath());
+        args.addAll(Arrays.asList("--threads", String.valueOf(UPLOAD_THREADS),
+                "--no-tui"));
+        if (albumArg != null) {
+            args.add("--album");
+            args.add(albumArg);
+        }
+        if (hasPair) args.add("--pair-live-photos");
+        ExecResult result = execGotohp(args, 3600);
+        UploadOutcome outcome = new UploadOutcome();
+        outcome.summary = parseSummary(result.output);
+        outcome.exitCode = result.exitCode;
+        outcome.cliError = result.exitCode != 0 || result.timedOut;
+        if (outcome.summary != null) {
+            JSONObject albumJson = outcome.summary.optJSONObject("album");
+            if (albumJson != null) {
+                outcome.albumError = albumJson.optString("error", "");
+                JSONArray keys = albumJson.optJSONArray("albumKeys");
+                if (keys != null && keys.length() > 0) {
+                    outcome.albumKey = keys.optString(0, null);
+                }
+            }
+        }
+        return outcome;
     }
 
     private JSONObject resultFor(JSONArray results, String fileName) {

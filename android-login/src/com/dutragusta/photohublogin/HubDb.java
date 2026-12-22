@@ -57,6 +57,10 @@ final class HubDb extends SQLiteOpenHelper {
         db.execSQL("CREATE INDEX IF NOT EXISTS queue ON jobs(state,due)");
         db.execSQL("CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,"
                 + "name TEXT,nickname TEXT DEFAULT '',updated INTEGER)");
+        // Nome normalizado do álbum -> album key do Google Fotos. O gotohp
+        // com --album <nome> sempre cria álbum novo; reutilizar exige a key.
+        db.execSQL("CREATE TABLE IF NOT EXISTS albums(name TEXT PRIMARY KEY,"
+                + "album_key TEXT,created INTEGER)");
     }
 
     @Override
@@ -72,20 +76,27 @@ final class HubDb extends SQLiteOpenHelper {
         }
         onCreate(db);
         // Migrações equivalentes às do server.mjs, por segurança.
-        addColumnIfMissing(db, "links", "album");
+        boolean albumColumnNew = addColumnIfMissing(db, "links", "album");
         addColumnIfMissing(db, "jobs", "mediakey");
         addColumnIfMissing(db, "jobs", "device_id");
         addColumnIfMissing(db, "jobs", "device_name");
-        db.execSQL("UPDATE links SET album=title WHERE album IS NULL OR album=''");
+        // Só na migração antiga o álbum herdava o título; hoje álbum vazio
+        // significa "sem álbum" (biblioteca) e não deve ser preenchido.
+        if (albumColumnNew) {
+            db.execSQL("UPDATE links SET album=title WHERE album IS NULL");
+        }
+        db.execSQL("UPDATE links SET album='' WHERE album IS NULL");
     }
 
-    private void addColumnIfMissing(SQLiteDatabase db, String table, String column) {
+    /** Retorna true se a coluna foi criada agora (migração antiga). */
+    private boolean addColumnIfMissing(SQLiteDatabase db, String table, String column) {
         try (Cursor c = db.rawQuery("PRAGMA table_info(" + table + ")", null)) {
             while (c.moveToNext()) {
-                if (column.equals(c.getString(1))) return;
+                if (column.equals(c.getString(1))) return false;
             }
         }
         db.execSQL("ALTER TABLE " + table + " ADD COLUMN " + column + " TEXT");
+        return true;
     }
 
     static long now() {
@@ -129,7 +140,8 @@ final class HubDb extends SQLiteOpenHelper {
         link.expires = c.getLong(c.getColumnIndexOrThrow("expires"));
         link.cap = c.getLong(c.getColumnIndexOrThrow("cap"));
         link.active = c.getInt(c.getColumnIndexOrThrow("active"));
-        if (link.album == null || link.album.isEmpty()) link.album = link.title;
+        if (link.album == null) link.album = "";
+        if (link.title == null || link.title.isEmpty()) link.title = "Envio de fotos";
         return link;
     }
 
@@ -328,6 +340,54 @@ final class HubDb extends SQLiteOpenHelper {
         try (Cursor c = getReadableDatabase().query("jobs", null, "digest=?",
                 new String[]{digest}, null, null, null)) {
             return c.moveToFirst() ? readJob(c) : null;
+        }
+    }
+
+    // ---------- álbuns (reuso pela album key) ----------
+
+    static String albumNorm(String name) {
+        return (name == null ? "" : name).trim().replaceAll("\\s+", " ")
+                .toLowerCase(java.util.Locale.ROOT);
+    }
+
+    synchronized String albumKeyFor(String albumName) {
+        try (Cursor c = getReadableDatabase().query("albums",
+                new String[]{"album_key"}, "name=?",
+                new String[]{albumNorm(albumName)}, null, null, null)) {
+            return c.moveToFirst() ? c.getString(0) : null;
+        }
+    }
+
+    synchronized void saveAlbumKey(String albumName, String key) {
+        if (albumName == null || albumName.trim().isEmpty()
+                || key == null || !key.startsWith("AF1Qip")) return;
+        getWritableDatabase().execSQL(
+                "INSERT INTO albums(name,album_key,created) VALUES(?,?,?) "
+                        + "ON CONFLICT(name) DO UPDATE SET album_key=excluded.album_key",
+                new Object[]{albumNorm(albumName), key, now()});
+    }
+
+    synchronized void deleteAlbumKey(String albumName) {
+        getWritableDatabase().delete("albums", "name=?",
+                new String[]{albumNorm(albumName)});
+    }
+
+    /** Jobs prontos para subir (fila com due vencido), mais antigos primeiro. */
+    synchronized List<Job> queuedJobs(int limit) {
+        List<Job> jobs = new ArrayList<>();
+        try (Cursor c = getReadableDatabase().query("jobs", null,
+                "state='fila' AND due<=?", new String[]{String.valueOf(now())},
+                null, null, "rowid", String.valueOf(limit))) {
+            while (c.moveToNext()) jobs.add(readJob(c));
+        }
+        return jobs;
+    }
+
+    synchronized int receivingCount() {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT count(*) FROM jobs WHERE state='recebendo'", null)) {
+            c.moveToFirst();
+            return c.getInt(0);
         }
     }
 

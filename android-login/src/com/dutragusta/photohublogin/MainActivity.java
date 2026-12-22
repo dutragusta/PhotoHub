@@ -334,8 +334,8 @@ public class MainActivity extends Activity {
         column.addView(tunnelToggleButton);
 
         column.addView(text("Novo link de envio", 16, true));
-        linkTitleField = field(column, "Nome do evento (ex.: Natal em família)", "", false);
-        linkAlbumField = field(column, "Álbum no Google Fotos (vazio = nome do evento)", "", false);
+        linkTitleField = field(column, "Nome do evento (ex.: Natal em família; vazio = Envio de fotos)", "", false);
+        linkAlbumField = field(column, "Álbum (vazio = sem álbum; para usar o nome do evento, repita o nome)", "", false);
         linkDaysField = field(column, "Validade em dias", "7", true);
         linkGbField = field(column, "Limite em GiB", "5", true);
         Button createButton = new Button(this);
@@ -453,8 +453,8 @@ public class MainActivity extends Activity {
 
     private void createLink() {
         String title = linkTitleField.getText().toString().trim();
+        if (title.isEmpty()) title = "Envio de fotos";
         String album = linkAlbumField.getText().toString().trim();
-        if (album.isEmpty()) album = title;
         int days;
         int gb;
         try {
@@ -464,7 +464,7 @@ public class MainActivity extends Activity {
             statusView.setText("Dias e GiB precisam ser números.");
             return;
         }
-        if (title.isEmpty() || title.length() > 80 || album.length() > 80
+        if (title.length() > 80 || album.length() > 80
                 || album.equalsIgnoreCase("AUTO") || days < 1 || days > 365
                 || gb < 1 || gb > 100) {
             statusView.setText("Confira o link: nome até 80 caracteres, álbum "
@@ -517,7 +517,7 @@ public class MainActivity extends Activity {
         image.setImageBitmap(bitmap);
         image.setAdjustViewBounds(true);
         content.addView(image);
-        content.addView(text(link.title + " · álbum: " + link.album
+        content.addView(text(link.title + " · " + (link.album.isEmpty() ? "sem álbum (biblioteca)" : "álbum: " + link.album)
                 + "\nAponte a câmera para enviar fotos.\n" + url, 14, false));
         new AlertDialog.Builder(this)
                 .setTitle("QR code do link")
@@ -638,7 +638,7 @@ public class MainActivity extends Activity {
         for (HubDb.Link link : db.listLinks()) {
             boolean active = link.active == 1 && link.expires > HubDb.now();
             long[] usage = db.linkUsage(link.id);
-            String detail = link.title + " · álbum: " + link.album + "\n"
+            String detail = link.title + " · " + (link.album.isEmpty() ? "sem álbum (biblioteca)" : "álbum: " + link.album) + "\n"
                     + usage[0] + " arquivo(s) · " + formatBytes(usage[1])
                     + " de " + link.cap / HubEngine.GIB + " GiB · "
                     + (active ? "até " + format.format(new Date(link.expires * 1000))
@@ -1182,11 +1182,31 @@ public class MainActivity extends Activity {
                 handler.post(() -> statusView.setText(
                         "Enviando " + name + " pelo gotohp embutido… "
                         + "pode demorar conforme o tamanho e a rede."));
+                HubDb hubDb = HubDb.get(this);
+                String storedKey = hubDb.albumKeyFor("PhotoHub Standalone");
                 EmbeddedResult result = runEmbeddedResult(embeddedBinary(),
                         new String[]{"upload", local.getAbsolutePath(),
-                                "--threads", "1", "--no-tui",
-                                "--album", "PhotoHub Standalone"},
+                                "--threads", "4", "--no-tui",
+                                "--album", storedKey != null
+                                        ? storedKey : "PhotoHub Standalone"},
                         null, 600);
+                // Guarda a key devolvida para não criar álbum novo a cada
+                // envio; se a key falhar (álbum apagado), limpa e recria.
+                String returnedKey = albumKeyFrom(result);
+                if (returnedKey != null) {
+                    hubDb.saveAlbumKey("PhotoHub Standalone", returnedKey);
+                } else if (storedKey != null && albumFailed(result)) {
+                    hubDb.deleteAlbumKey("PhotoHub Standalone");
+                    result = runEmbeddedResult(embeddedBinary(),
+                            new String[]{"upload", local.getAbsolutePath(),
+                                    "--threads", "4", "--no-tui",
+                                    "--album", "PhotoHub Standalone"},
+                            null, 600);
+                    returnedKey = albumKeyFrom(result);
+                    if (returnedKey != null) {
+                        hubDb.saveAlbumKey("PhotoHub Standalone", returnedKey);
+                    }
+                }
                 String summary = summarizeUpload(result);
                 boolean success = summary.startsWith("✅");
                 if (success && local.exists()) local.delete();
@@ -1203,6 +1223,32 @@ public class MainActivity extends Activity {
                 });
             }
         }).start();
+    }
+
+    private JSONObject uploadJson(EmbeddedResult result) {
+        String output = result.output == null ? "" : result.output;
+        int start = output.indexOf('{');
+        int end = output.lastIndexOf('}');
+        if (start < 0 || end <= start) return null;
+        try {
+            return new JSONObject(output.substring(start, end + 1));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String albumKeyFrom(EmbeddedResult result) {
+        JSONObject json = uploadJson(result);
+        JSONObject album = json != null ? json.optJSONObject("album") : null;
+        JSONArray keys = album != null ? album.optJSONArray("albumKeys") : null;
+        return keys != null && keys.length() > 0 ? keys.optString(0, null) : null;
+    }
+
+    private boolean albumFailed(EmbeddedResult result) {
+        JSONObject json = uploadJson(result);
+        JSONObject album = json != null ? json.optJSONObject("album") : null;
+        return result.exitCode != 0
+                || (album != null && !album.optString("error", "").isEmpty());
     }
 
     private String summarizeUpload(EmbeddedResult result) {

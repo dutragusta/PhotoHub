@@ -165,7 +165,7 @@ fase 2 (login standalone → foto de teste → conferir o álbum **PhotoHub
 Standalone** no Google Fotos). O token do teste anterior já foi consumido/
 expirou; é só entrar de novo.
 
-### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.2`, versionCode 7; melhorias na `2.1`, versionCode 8)
+### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.2`, versionCode 7; melhorias na `2.1`, versionCode 8; correções na `2.2`, versionCode 9)
 
 Confirmado no Moto G9 Play com o `1.3-proto`: login standalone e foto de
 teste fecharam o ciclo — álbum **PhotoHub Standalone** criado, qualidade
@@ -196,11 +196,11 @@ dentro do app, sem Termux:
   `duplicado`, `cópia`, `expirado`), na pasta privada do app
   (`files/photohub/`). Dedup por SHA-256, retry com backoff, espera de 60s
   para parear Live Photo (`--pair-live-photos`), staging com o nome
-  original, upload com `--threads 1 --no-tui --album <álbum>` e confirmação
+  original, upload em lote por álbum com `--threads 4 --no-tui` (ver 2.2 abaixo) e confirmação
   automática só com prova no JSON do gotohp; erro de álbum ou JSON ilegível
   vai para `revisar` mantendo a cópia local. Sem conta conectada, a fila
   espera sem queimar tentativas.
-- **Painel nativo**: criar link (título, álbum com default = título, dias,
+- **Painel nativo**: criar link (título, álbum — vazio = sem álbum, dias,
   GiB; token `SecureRandom` de 24 bytes em hex), listar links com **Copiar
   link**, **Compartilhar** (Intent) e **Revogar**, listar recebimentos
   recentes com estado (e Confirmar backup/Reenviar quando aplicável),
@@ -228,7 +228,7 @@ dentro do app, sem Termux:
   a rede permitir saída TCP/853); o cgo conserta a resolução dos hosts
   seguintes via DNS do sistema.
 
-Compilar a 2.1:
+Compilar a 2.2:
 
 ```bash
 bash build-gotohp.sh       # libgotohp.so (cgo+NDK)
@@ -243,7 +243,7 @@ teste continuam funcionando como antes.
 
 Roteiro de teste no aparelho:
 
-1. Instale o APK 2.1 por cima do atual (mesma assinatura) e abra o app.
+1. Instale o APK 2.2 por cima do atual (mesma assinatura) e abra o app.
    A conta standalone já conectada continua valendo.
 2. Toque em **Ligar servidor** e aceite a permissão de notificações. Deve
    aparecer a notificação fixa "PhotoHub rodando".
@@ -307,3 +307,28 @@ Limitações conhecidas: só arm64; o aparelho precisa ficar ligado, na tomada
 e com internet (ele é o servidor); a URL do quick tunnel é temporária e
 muda a cada religamento; o banco/fila do standalone são separados dos do
 Termux; integração com o Google Fotos continua não oficial.
+
+Correções da 2.2:
+
+- **Álbum reutilizado**: `--album <nome>` no gotohp sempre cria álbum novo;
+  reutilizar exige a album key (`AF1Qip...`) do JSON. A tabela `albums`
+  (nome normalizado → key) guarda a key da primeira vez e os envios
+  seguintes — inclusive de outros links com o mesmo nome de álbum, e a
+  foto de teste standalone — usam `--album <key>`. Se a key falhar (álbum
+  apagado no Google Fotos), ela é limpa e o worker tenta uma vez pelo nome,
+  criando um álbum novo e guardando a key nova. Álbuns duplicados antigos
+  podem ser mesclados manualmente no Google Fotos.
+- **Velocidade**: portal envia até 3 arquivos em paralelo (chunks
+  sequenciais por arquivo; a confirmação não segura a vaga), worker agrupa
+  os arquivos prontos do mesmo álbum numa invocação só do gotohp (janela de
+  coleta de até 5s enquanto há arquivos chegando, até 20 por lote, Live
+  Photo pareada dentro do lote) com `--threads 4`. O teto continua sendo a
+  rede (upload da casa, Wi-Fi do aparelho servidor, túnel) e a espera de
+  60s pelo par de Live Photo.
+- **Nome vazio**: evento vazio vira "Envio de fotos"; álbum vazio = sem
+  álbum (upload sem `--album`, portal avisa que vai para a biblioteca e a
+  confirmação vira "✅ Salvo no Google Fotos — pode apagar"). O nome do
+  evento só aparece no Google Fotos se for também o nome do álbum.
+- **Live Photo no iPhone**: pelo seletor do navegador só a foto é enviada;
+  o portal mostra a dica de exportar HEIC + MOV pelo app Arquivos e
+  selecionar os dois para o pareamento funcionar.
