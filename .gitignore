@@ -1,0 +1,10 @@
+# Nunca versionar credenciais nem dados locais
+token.txt
+*.token
+.photohub/
+hub.sqlite*
+config
+android-login/build/
+android-login/*.apk
+*.keystore
+*.idsig

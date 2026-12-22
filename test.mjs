@@ -13,6 +13,8 @@ test('PhotoHub HTTP + SQLite',async t=>{
  fs.writeFileSync(cli,'#!'+process.execPath+'\n'+`
  const fs=require('fs'),a=process.argv.slice(2)
  if(a[1]==='--help'){console.log('--threads');process.exit()}
+ if(a[0]==='creds'&&a[1]==='add'){const v=fs.readFileSync(0,'utf8').trim();if(v.length<20)process.exit(4);fs.writeFileSync(process.env.PH_HOME+'/creds-ok',String(v.length));console.log('ok');process.exit()}
+ if(a[0]==='creds'&&a[1]==='list'){console.log('Credentials:');console.log('  * teste@example.com');process.exit()}
  if(a[0]!=='upload'||a[2]!=='--threads'||a[3]!=='1'||!fs.existsSync(a[1]))process.exit(3)
  const f=process.env.PH_HOME+'/attempt'
  if(!fs.existsSync(f)){fs.writeFileSync(f,'1');process.exit(1)}
@@ -57,6 +59,13 @@ test('PhotoHub HTTP + SQLite',async t=>{
  for(let i=0;i<65;i++){j=(await call('@dashboard')).jobs[0];if(j.state==='revisar')break;await wait(100)}
  assert.equal(j.tries,2);assert.equal(j.state,'revisar');assert.ok(fs.existsSync(root+'/'+id))
  await call('@confirm',{id});assert.ok(!fs.existsSync(root+'/'+id))
+ })
+ await t.test('login google pelo app companheiro',async()=>{
+ const saved=key;key='';await call('@google-login',{token:'x'.repeat(40)},401);key=saved
+ const r=await call('@google-login',{token:'oauth2_4/'+'x'.repeat(40)})
+ assert.equal(r.account,'teste@example.com');assert.ok(!JSON.stringify(r).includes('oauth2_4'))
+ assert.equal(fs.readFileSync(root+'/creds-ok','utf8'),'49')
+ await call('@google-login',{token:'curto'},400)
  })
  await t.test('deduplicação e revogação',async()=>{
  id=(await call('start',meta)).id

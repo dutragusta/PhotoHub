@@ -36,22 +36,39 @@ bash build-cli.sh
 
 A receita experimental fixa a tag v0.11.1, verifica o marcador de compilação cli, tenta uma compilação Go para Linux ARM64 sem CGO e limita paralelismo. Verifique as mensagens do compilador se dependências, versão de Go ou requisitos do projeto mudarem. Não use binários amd64 diretamente no ARM64. Se houver falha, mantenha o backup desativado.
 
-Configure a conta localmente conforme a documentação do gotohp. Use uma conta dedicada. Quando tiver a credencial aceita pelo CLI, leia sem gravar o valor no histórico.
+### Autenticar a conta Google (Embedded Setup)
+
+O `gotohp-cli` não tem login por e-mail/senha. Ele aceita o valor do cookie `oauth_token` gerado pelo Google Embedded Setup (ou a string bruta `androidId=...&Email=...&Token=...`). Sem isso, `creds list` mostra `No credentials found` e o upload falha com `no account is selected`. Use uma conta dedicada ao projeto.
+
+A página web do PhotoHub, sozinha, não consegue gerar essa tela e capturar o cookie: o navegador bloqueia ler cookies de `accounts.google.com` a partir de outra origem, e o `oauth_token` é HttpOnly. Por isso existe o app companheiro em `android-login/`: ele abre o EmbeddedSetup numa WebView própria, lê o cookie via `CookieManager` e entrega só para o PhotoHub local (`POST /google-login`, porta do painel e com sessão). Com o servidor rodando (`bash start.sh`), instale o APK, digite a senha do painel, entre com a conta dedicada e toque em **I agree** — sem PC e sem copiar token. Detalhes e compilação em `android-login/README.md`. As rotas manuais abaixo continuam como alternativa.
+
+Sem PC, no próprio Moto G9 (o Chrome do Android não expõe o DevTools, mas o Firefox aceita extensão de cookies):
+
+1. Instale o Firefox no Moto G9 e, nele, a extensão **Cookie-Editor** (addons.mozilla.org, compatível com Firefox for Android).
+2. No Firefox, abra https://accounts.google.com/EmbeddedSetup e entre com a conta dedicada.
+3. Toque em **I agree / Concordo**. A página pode ficar carregando para sempre; é o comportamento esperado.
+4. Sem sair da aba, abra o menu do Firefox → **Extensões** → **Cookie-Editor**, localize o cookie `oauth_token` e copie **só o valor** dele.
+5. Cole no Termux (passo seguinte) e use na hora: o cookie é de uso único e vida curta. Depois, limpe os dados do Firefox/extensão ou desinstale os dois.
+
+Alternativa com PC: no Chrome, abra o mesmo endereço, entre, clique em **I agree**, aperte `F12` → **Application** (ou **Storage**) → **Cookies** → `https://accounts.google.com` e copie só o valor do `oauth_token`.
+
+Esse valor é uma credencial: não envie por chat, não cole em issue/commit e não salve em arquivo versionado. Se precisar de arquivo temporário via USB, apague-o logo após importar.
+
+No Termux do Moto G9, importe sem gravar no histórico do shell:
 
 ```bash
-read -rsp 'Credencial do gotohp: ' cred; echo
-printf '%s\n' "$cred" | ./cli.sh creds add -
-unset cred
-./cli.sh creds set seu-email@example.com
+cd ~/PhotoHub
+bash conta.sh        # cola o oauth_token; a entrada fica oculta
+bash cli.sh creds list
 ```
 
-Use o endereço da conta cadastrada. As credenciais ficam na configuração do CLI no Debian. Não compartilhe tokens, logs ou backups dessa pasta. O PhotoHub usa a conta selecionada. Não alterne contas na mesma base porque a deduplicação é global.
+O `conta.sh` repassa o valor por stdin para `cli.sh creds add -`; o gotohp troca o cookie por uma credencial, valida e já deixa essa conta selecionada (marcada com `*` no `creds list`). Só use `bash cli.sh creds set seu-email@example.com` se houver mais de uma conta e a ativa não for a certa. As credenciais ficam na configuração do CLI dentro do Debian (proot). Não compartilhe tokens, logs ou backups dessa pasta. O PhotoHub usa a conta selecionada; não alterne contas na mesma base porque a deduplicação é global. Se o Google rejeitar o cookie, gere um novo no Embedded Setup e rode `bash conta.sh` de novo.
 
-Teste primeiro com uma imagem descartável própria. Troque o caminho pelo de uma imagem real.
+Teste primeiro com uma imagem descartável própria. Troque o caminho pelo de uma imagem real. `-t`/`--threads` é flag do subcomando `upload` (não do comando raiz) e no Moto G9 Play fica em `1`: o servidor já chama o CLI com `--threads 1` e processa um item por vez, para não travar nos 4 GB de RAM nem no I/O via proot.
 
 ```bash
 cp ~/storage/downloads/teste.jpg ~/.photohub/teste.jpg
-./cli.sh upload "$HOME/.photohub/teste.jpg" --threads 1
+bash cli.sh upload "$HOME/.photohub/teste.jpg" -t 1
 echo $?
 ```
 
@@ -99,7 +116,7 @@ node --test test.mjs ui.test.mjs
 for s in *.sh; do bash -n "$s" || exit 1; done
 ```
 
-Consulte TESTES.txt para os resultados locais. O teste HTTP usa um processo CLI simulado que falha na primeira chamada. O teste do cliente usa DOM e rede simulados. Para executar o teste de navegador em um computador com Node e Python, use um ambiente virtual com Playwright.
+Consulte TESTES.txt para os resultados locais. O teste HTTP usa um processo CLI simulado que falha na primeira chamada. O teste do cliente usa DOM e rede simulados. O `browser_test.py` é opcional e só roda em computador: ele exige Playwright + Chromium e **não** deve ser executado no Termux/Android (lá a validação é `node --test test.mjs ui.test.mjs` mais o teste manual no navegador do aparelho). A falta do módulo `playwright` no Moto G9 não é erro da instalação. Para executar o teste de navegador em um computador com Node e Python, use um ambiente virtual com Playwright.
 
 ```bash
 python -m pip install playwright
