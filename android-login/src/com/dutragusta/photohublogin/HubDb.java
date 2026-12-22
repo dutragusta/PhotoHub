@@ -22,6 +22,8 @@ final class HubDb extends SQLiteOpenHelper {
 
     static final class Link {
         String id, title, album, shareUrl;
+        /** Aviso informativo de criação/edição (não vai ao banco). */
+        String notice = "";
         long expires, cap;
         int active;
     }
@@ -148,6 +150,147 @@ final class HubDb extends SQLiteOpenHelper {
         return createLink(title, album, days, gb, "");
     }
 
+    /**
+     * Extrai a album key (AF1Qip...) da URL longa da página do álbum
+     * (photos.google.com/album/AF1Qip... ou /share/AF1Qip...?key=...).
+     * Link curto (photos.app.goo.gl) não traz a key: retorna null e nada
+     * é resolvido por rede. Mesma regra do server.mjs.
+     */
+    static String extractAlbumKey(String shareUrl) {
+        if (shareUrl == null || shareUrl.isEmpty()) return null;
+        try {
+            URI uri = new URI(shareUrl);
+            if (!"photos.google.com".equalsIgnoreCase(uri.getHost())) {
+                return null;
+            }
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("/(?:album|share)/(AF1Qip[A-Za-z0-9_-]+)")
+                    .matcher(uri.getPath() == null ? "" : uri.getPath());
+            return m.find() ? m.group(1) : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * Aviso quando o share_url não identifica o álbum: sem a key, o
+     * upload pode criar outro álbum com o mesmo nome. "" = tudo certo.
+     */
+    static String shareUrlWarning(String album, String shareUrl) {
+        if (album == null || album.trim().isEmpty()
+                || shareUrl == null || shareUrl.isEmpty()
+                || extractAlbumKey(shareUrl) != null) {
+            return "";
+        }
+        String host = "";
+        try {
+            host = new URI(shareUrl).getHost();
+        } catch (Exception ignored) {
+        }
+        String fluxo = "Fluxo certo: deixe o PhotoHub criar o álbum no "
+                + "primeiro upload, compartilhe ESSE álbum no Google Fotos "
+                + "e cole o link aqui editando o link — ou cole a URL longa "
+                + "da página do álbum (photos.google.com/album/AF1Qip...), "
+                + "que identifica o álbum existente.";
+        if ("photos.app.goo.gl".equalsIgnoreCase(host)) {
+            return "⚠️ Esse link curto do álbum não traz a identificação "
+                    + "do álbum, então os uploads podem criar OUTRO álbum "
+                    + "com o mesmo nome e o compartilhado ficar vazio. "
+                    + fluxo;
+        }
+        return "⚠️ Não encontrei a identificação do álbum (AF1Qip...) "
+                + "nesse link, então os uploads podem criar OUTRO álbum "
+                + "com o mesmo nome. " + fluxo;
+    }
+
+    /** Se a URL traz a key e há álbum nomeado, mapeia nome→key. */
+    private void applyShareMapping(String album, String shareUrl) {
+        String key = extractAlbumKey(shareUrl);
+        if (album != null && !album.trim().isEmpty() && key != null) {
+            saveAlbumKey(album, key);
+        }
+    }
+
+    /**
+     * URL automática do álbum: com álbum preenchido e key conhecida
+     * (criada pelo PhotoHub no primeiro upload ou mapeada via URL longa
+     * colada), a página da pessoa mostra o álbum sem share_url manual.
+     * Álbum vazio ou sem key ainda = "". O gotohp NÃO compartilha o
+     * álbum (só cria e adiciona itens): para a pessoa ver sem login, o
+     * dono compartilha uma vez no Google Fotos.
+     */
+    synchronized String albumUrlFor(String album) {
+        if (album == null || album.trim().isEmpty()) return "";
+        String key = albumKeyFor(album);
+        return key == null ? "" : "https://photos.google.com/album/" + key;
+    }
+
+    /** share_url manual tem prioridade sobre o link automático. */
+    synchronized String effectiveShareUrl(Link link) {
+        if (link.shareUrl != null && !link.shareUrl.isEmpty()) {
+            return link.shareUrl;
+        }
+        return albumUrlFor(link.album);
+    }
+
+    /**
+     * Aviso informativo (não bloqueia): nome de álbum já usado por outro
+     * link ou já mapeado = MESMO álbum de destino, reutilizado pela key.
+     */
+    synchronized String duplicateAlbumNotice(String album, String excludeId) {
+        if (album == null || album.trim().isEmpty()) return "";
+        String norm = albumNorm(album);
+        boolean other = false;
+        for (Link l : listLinks()) {
+            if (!l.id.equals(excludeId) && albumNorm(l.album).equals(norm)) {
+                other = true;
+                break;
+            }
+        }
+        if (!other && albumKeyFor(album) == null) return "";
+        return "ℹ️ O álbum \"" + album + "\" já existe no PhotoHub: os "
+                + "envios deste link vão para o MESMO álbum no Google "
+                + "Fotos (reutilizado, não cria outro).";
+    }
+
+    /**
+     * Renomear o álbum na edição mantém o destino: copia a key do nome
+     * antigo para o novo (o mapeamento antigo fica, para outros links que
+     * ainda usam o nome antigo não quebrarem). Se o novo nome já tem key
+     * própria, ela vence. O título dentro do Google Fotos NÃO muda
+     * sozinho (o gotohp não renomeia álbum).
+     */
+    synchronized String renameAlbumNotice(String oldAlbum, String newAlbum) {
+        if (oldAlbum == null || newAlbum == null
+                || oldAlbum.trim().isEmpty() || newAlbum.trim().isEmpty()
+                || albumNorm(oldAlbum).equals(albumNorm(newAlbum))) {
+            return "";
+        }
+        String oldKey = albumKeyFor(oldAlbum);
+        if (oldKey == null) return "";
+        String newKey = albumKeyFor(newAlbum);
+        if (newKey != null && !newKey.equals(oldKey)) {
+            return "ℹ️ Já existe um álbum \"" + newAlbum + "\" conhecido: "
+                    + "os próximos envios vão para ESSE álbum, não para o "
+                    + "antigo \"" + oldAlbum + "\".";
+        }
+        if (newKey == null) saveAlbumKey(newAlbum, oldKey);
+        return "ℹ️ Álbum renomeado para \"" + newAlbum + "\" mantendo o "
+                + "mesmo destino: os próximos envios caem no mesmo álbum "
+                + "do Google Fotos. O título lá dentro não muda sozinho — "
+                + "renomeie também no Google Fotos, se quiser.";
+    }
+
+    static String joinNotices(String... parts) {
+        StringBuilder out = new StringBuilder();
+        for (String part : parts) {
+            if (part == null || part.isEmpty()) continue;
+            if (out.length() > 0) out.append("\n\n");
+            out.append(part);
+        }
+        return out.toString();
+    }
+
     synchronized Link createLink(String title, String album, int days, int gb,
                                  String shareUrl) {
         Link link = new Link();
@@ -166,8 +309,44 @@ final class HubDb extends SQLiteOpenHelper {
         values.put("expires", link.expires);
         values.put("cap", link.cap);
         values.put("active", 1);
+        String dupNotice = duplicateAlbumNotice(link.album, link.id);
         getWritableDatabase().insertOrThrow("links", null, values);
+        applyShareMapping(link.album, link.shareUrl);
+        link.notice = joinNotices(dupNotice,
+                shareUrlWarning(link.album, link.shareUrl));
         return link;
+    }
+
+    /**
+     * Edita um link já criado sem trocar o token (quem já tem o link
+     * continua usando) e sem mexer nos jobs recebidos. days null mantém
+     * a validade atual; preenchido conta a partir de hoje. Link encerrado
+     * pode ser editado, mas continua encerrado (reativar é separado) —
+     * salvo se só estava expirado e ganhou dias. Retorna o aviso
+     * informativo ("" se nenhum) ou null se o link não existe.
+     */
+    synchronized String updateLink(String id, String title, String album,
+                                    Integer days, int gb, String shareUrl) {
+        Link existing = getLink(id);
+        if (existing == null) return null;
+        String dupNotice = albumNorm(album).equals(albumNorm(existing.album))
+                ? "" : duplicateAlbumNotice(album, id);
+        // URL longa colada manda no destino: sem aviso/cópia de renomear.
+        String renameNotice = extractAlbumKey(shareUrl) != null
+                ? "" : renameAlbumNotice(existing.album, album);
+        ContentValues values = new ContentValues();
+        values.put("title", title);
+        values.put("album", album);
+        values.put("share_url", shareUrl == null ? "" : shareUrl);
+        values.put("expires", days == null
+                ? existing.expires : now() + 86400L * days);
+        values.put("cap", gb * (1L << 30));
+        int rows = getWritableDatabase().update("links", values, "id=?",
+                new String[]{id});
+        if (rows == 0) return null;
+        applyShareMapping(album, shareUrl);
+        return joinNotices(dupNotice, renameNotice,
+                shareUrlWarning(album, shareUrl));
     }
 
     private Link readLink(Cursor c) {
@@ -353,7 +532,8 @@ final class HubDb extends SQLiteOpenHelper {
     synchronized long[] linkUsage(String linkId) {
         try (Cursor c = getReadableDatabase().rawQuery(
                 "SELECT count(*),coalesce(sum(size),0) FROM jobs "
-                        + "WHERE link=? AND state!='expirado'",
+                        + "WHERE link=? AND state NOT IN "
+                        + "('expirado','duplicado','cópia')",
                 new String[]{linkId})) {
             c.moveToFirst();
             return new long[]{c.getLong(0), c.getLong(1)};
@@ -374,6 +554,66 @@ final class HubDb extends SQLiteOpenHelper {
                 "state='fila' AND due<=?", new String[]{String.valueOf(now())},
                 null, null, "rowid", "1")) {
             return c.moveToFirst() ? readJob(c) : null;
+        }
+    }
+
+    /** Prova real de duplicada: confirmado com mediakey ou remote-duplicate. */
+    synchronized Job proofJob(String digest, long size) {
+        try (Cursor c = getReadableDatabase().query("jobs", null,
+                "digest=? AND size=? AND state='confirmado' AND "
+                        + "((mediakey IS NOT NULL AND mediakey!='') "
+                        + "OR note='já estava no Google Fotos')",
+                new String[]{digest, String.valueOf(size)}, null, null, null)) {
+            return c.moveToFirst() ? readJob(c) : null;
+        }
+    }
+
+    /** Registra duplicada detectada antes dos bytes (sem consumir cota). */
+    synchronized void insertDuplicateJob(String id, String linkId, String name,
+                                         long size, String proofId,
+                                         String deviceId, String deviceName) {
+        ContentValues values = new ContentValues();
+        values.put("id", id);
+        values.put("link", linkId);
+        values.put("name", name);
+        values.put("size", size);
+        values.put("off", size);
+        values.put("state", "duplicado");
+        values.put("note", proofId);
+        values.put("updated", now());
+        values.put("device_id", deviceId);
+        values.put("device_name", deviceName);
+        getWritableDatabase().insertOrThrow("jobs", null, values);
+    }
+
+    /** [confirmados, aparelhos distintos, bytes salvos, último envio]. */
+    synchronized long[] linkHistory(String linkId) {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT "
+                        + "(SELECT count(*) FROM jobs WHERE link=? "
+                        + "AND state='confirmado'),"
+                        + "(SELECT count(DISTINCT device_id) FROM jobs "
+                        + "WHERE link=? AND device_id IS NOT NULL "
+                        + "AND state!='expirado'),"
+                        + "(SELECT coalesce(sum(size),0) FROM jobs WHERE link=? "
+                        + "AND state='confirmado'),"
+                        + "(SELECT coalesce(max(updated),0) FROM jobs "
+                        + "WHERE link=?)",
+                new String[]{linkId, linkId, linkId, linkId})) {
+            c.moveToFirst();
+            return new long[]{c.getLong(0), c.getLong(1), c.getLong(2),
+                    c.getLong(3)};
+        }
+    }
+
+    /** Jobs ainda pendentes de um link (recebendo/fila/enviando). */
+    synchronized long pendingCount(String linkId) {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT count(*) FROM jobs WHERE link=? AND state IN "
+                        + "('recebendo','fila','enviando')",
+                new String[]{linkId})) {
+            c.moveToFirst();
+            return c.getLong(0);
         }
     }
 

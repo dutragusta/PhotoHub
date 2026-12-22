@@ -217,9 +217,57 @@ final class PortalServer {
                 JSONObject response = new JSONObject();
                 response.put("title", link.title);
                 response.put("album", link.album);
-                response.put("shareUrl",
-                        link.shareUrl == null ? "" : link.shareUrl);
+                // Manual tem prioridade; sem ele, álbum preenchido com
+                // key conhecida entra automático na página da pessoa.
+                response.put("shareUrl", db.effectiveShareUrl(link));
                 response.put("chunk", HubEngine.CHUNK);
+                sendJson(out, 200, response);
+                return;
+            }
+            if ("/check".equals(path)) {
+                // Duplicada detectada na hora: hash antes dos bytes. Só
+                // marca salva com prova real anterior (confirmado com
+                // mediakey ou remote-duplicate); sem prova, fluxo normal.
+                JSONObject body = parseJson(raw);
+                String name = body.optString("name", null);
+                long size = body.optLong("size", -1);
+                String hash = body.optString("hash", "");
+                String ext = HubEngine.extOf(name == null ? "" : name);
+                check(name != null && name.length() <= 240
+                                && MEDIA.contains(ext) && size >= 12
+                                && size <= 4 * HubEngine.GIB
+                                && hash.matches("[0-9a-f]{64}"),
+                        400, "Formato ou tamanho inválido");
+                HubDb.Job proof = db.proofJob(hash, size);
+                JSONObject response = new JSONObject();
+                if (proof == null) {
+                    response.put("duplicate", false);
+                } else {
+                    String deviceId = body.optString("deviceId", "");
+                    if (!deviceId.matches("[A-Za-z0-9_-]{8,80}")) {
+                        deviceId = null;
+                    }
+                    String deviceName = deviceId == null
+                            ? "Dispositivo desconhecido"
+                            : body.optString("deviceName", "")
+                                    .replaceAll("[\\u0000-\\u001f]", " ")
+                                    .trim();
+                    if (deviceName.isEmpty()) {
+                        deviceName = "Dispositivo desconhecido";
+                    }
+                    if (deviceName.length() > 80) {
+                        deviceName = deviceName.substring(0, 80);
+                    }
+                    if (deviceId != null) db.upsertDevice(deviceId, deviceName);
+                    String id = db.token() + "." + ext;
+                    db.insertDuplicateJob(id, link.id, name, size, proof.id,
+                            deviceId, deviceName);
+                    response.put("duplicate", true);
+                    response.put("id", id);
+                    response.put("state", "duplicado");
+                    response.put("album", link.album);
+                    response.put("shareUrl", db.effectiveShareUrl(link));
+                }
                 sendJson(out, 200, response);
                 return;
             }
@@ -246,6 +294,8 @@ final class PortalServer {
                 if (deviceId != null) db.upsertDevice(deviceId, deviceName);
                 String id = db.token() + "." + ext;
                 db.insertJob(id, link.id, name, size, deviceId, deviceName);
+                HubNotifier.uploadStarted(context, link.id, link.title,
+                        deviceName);
                 JSONObject response = new JSONObject();
                 response.put("id", id);
                 response.put("off", 0);
@@ -330,6 +380,11 @@ final class PortalServer {
             response.put("name", current.name);
             response.put("note", current.note);
             response.put("album", link.album);
+            // Dinâmico: assim que o primeiro upload cria o álbum e a key
+            // é guardada, o portal mostra o link sem recarregar.
+            HubDb.Link freshLink2 = db.getLink(link.id);
+            response.put("shareUrl", db.effectiveShareUrl(
+                    freshLink2 != null ? freshLink2 : link));
             sendJson(out, 200, response);
         } catch (ApiError e) {
             JSONObject response = new JSONObject();

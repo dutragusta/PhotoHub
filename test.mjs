@@ -6,6 +6,7 @@ import path from 'node:path'
 import {spawn,execFileSync} from 'node:child_process'
 import {setTimeout as wait} from 'node:timers/promises'
 import {DatabaseSync} from 'node:sqlite'
+import crypto from 'node:crypto'
 test('PhotoHub HTTP + SQLite',async t=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'ph-'))
  const cli=root+'/fake', password='senha-teste-local',port=26000+Math.floor(Math.random()*8000)
@@ -245,6 +246,197 @@ test('PhotoHub HTTP + SQLite',async t=>{
  dash=await call('@dashboard')
  assert.ok(!dash.links.some(x=>x.id===temp))
  assert.ok(dash.jobs.some(x=>x.name==='confirmado.jpg'))
+ })
+ await t.test('editar link preserva token/jobs e share_url longo mapeia a key',async()=>{
+ const before=(await call('@dashboard')).links.find(x=>x.id===link)
+ const jobsBefore=(await call('@dashboard')).jobs.filter(j=>j.link===link).length
+ assert.ok(jobsBefore>0,'link já tem jobs para preservar')
+ // Validações iguais às da criação + link inexistente.
+ await call('@edit',{id:link,title:'X',album:'AUTO',days:null,gb:1},400)
+ await call('@edit',{id:link,title:'X',album:'Manual',days:0,gb:1},400)
+ await call('@edit',{id:link,title:'X',album:'Manual',days:366,gb:1},400)
+ await call('@edit',{id:link,title:'X',album:'Manual',days:null,gb:101},400)
+ await call('@edit',{id:link,title:'X',album:'Manual',days:null,gb:1,shareUrl:'http://photos.google.com/album/AF1QipManual123'},400)
+ await call('@edit',{id:'nao-existe',title:'X',album:'Manual',days:null,gb:1},404)
+ const edited=await call('@edit',{id:link,title:'Viagem editada',album:'Manual',days:null,gb:2,shareUrl:'https://photos.google.com/album/AF1QipManual123'})
+ const after=edited.links.find(x=>x.id===link)
+ assert.ok(after,'token do link preservado na edição')
+ assert.equal(after.title,'Viagem editada');assert.equal(after.album,'Manual')
+ assert.equal(after.expires,before.expires,'days vazio mantém a validade')
+ assert.equal(after.cap,2*2**30)
+ assert.equal(edited.notice,'','URL longa com key não gera aviso')
+ assert.equal(edited.jobs.filter(j=>j.link===link).length,jobsBefore,'jobs antigos preservados')
+ const info=await call('info')
+ assert.equal(info.title,'Viagem editada');assert.equal(info.album,'Manual')
+ assert.equal(info.shareUrl,'https://photos.google.com/album/AF1QipManual123')
+ // Upload seguinte vai para o álbum manual existente, pela key extraída.
+ const b=Buffer.alloc(64,51);b.set([255,216,255])
+ assert.equal((await sendFile('manual.jpg',b)).state,'confirmado')
+ const calls=fs.readFileSync(root+'/cli-args.log','utf8').trim().split('\n').map(JSON.parse)
+ assert.equal(calls.at(-1)[calls.at(-1).indexOf('--album')+1],'AF1QipManual123','upload usa a key do share_url, não cria álbum novo')
+ // Editar com dias preenchido conta a partir de hoje.
+ const renewed=await call('@edit',{id:link,title:'Viagem editada',album:'Manual',days:10,gb:2,shareUrl:'https://photos.google.com/album/AF1QipManual123'})
+ assert.ok(renewed.links.find(x=>x.id===link).expires>Date.now()/1000+9*86400)
+ })
+ await t.test('extração de key: variantes, link curto avisa sem mapear',async()=>{
+ const albumKeyOf=name=>{
+ const db=new DatabaseSync(root+'/hub.sqlite',{readOnly:true})
+ const row=db.prepare('SELECT album_key FROM albums WHERE name=?').get(name)
+ db.close();return row?.album_key||null
+ }
+ // /share/AF1Qip...?key=... também traz a key no caminho.
+ const share=await call('@create',{title:'ShareKey',album:'ShareKey',shareUrl:'https://photos.google.com/share/AF1QipShareKey9?key=abc123',days:2,gb:1})
+ assert.equal(share.notice,'')
+ assert.equal(albumKeyOf('sharekey'),'AF1QipShareKey9')
+ // /u/0/album/AF1Qip... idem.
+ const u0=await call('@create',{title:'U0',album:'U0Album',shareUrl:'https://photos.google.com/u/0/album/AF1QipU0Key',days:2,gb:1})
+ assert.equal(u0.notice,'');assert.equal(albumKeyOf('u0album'),'AF1QipU0Key')
+ // Link curto: aviso claro e nenhum mapeamento inventado.
+ const curto=await call('@create',{title:'Curto',album:'Curto',shareUrl:'https://photos.app.goo.gl/abc123',days:2,gb:1})
+ assert.match(curto.notice,/link curto/)
+ assert.match(curto.notice,/OUTRO álbum/)
+ assert.equal(albumKeyOf('curto'),null,'link curto não mapeia key')
+ // URL longa sem key e host errado também avisam sem mapear.
+ const semKey=await call('@create',{title:'SemKey',album:'SemKey',shareUrl:'https://photos.google.com/album/12345',days:2,gb:1})
+ assert.match(semKey.notice,/AF1Qip/);assert.equal(albumKeyOf('semkey'),null)
+ const hostErrado=await call('@create',{title:'Host',album:'HostErrado',shareUrl:'https://example.com/album/AF1QipFake',days:2,gb:1})
+ assert.match(hostErrado.notice,/AF1Qip/);assert.equal(albumKeyOf('hosterrado'),null)
+ // Sem álbum nomeado, share_url curto não gera aviso (só serve p/ ver).
+ const semAlbum=await call('@create',{title:'SoVer',album:'',shareUrl:'https://photos.app.goo.gl/xyz',days:2,gb:1})
+ assert.equal(semAlbum.notice,'')
+ // Editar link encerrado: salva, mas continua encerrado.
+ const temp=curto.links[0].id
+ await call('@revoke',{id:temp})
+ const editedClosed=await call('@edit',{id:temp,title:'Curto editado',album:'Curto',days:null,gb:3,shareUrl:'https://photos.google.com/album/AF1QipCurtoKey'})
+ const closed=editedClosed.links.find(x=>x.id===temp)
+ assert.equal(closed.title,'Curto editado');assert.equal(closed.active,0,'encerrado continua encerrado após editar')
+ assert.equal(albumKeyOf('curto'),'AF1QipCurtoKey','edição com URL longa mapeia a key')
+ })
+ await t.test('link automático do álbum, nome repetido e renomear mantendo destino',async()=>{
+ const savedLink=link
+ const albumKeyOf=name=>{
+ const db=new DatabaseSync(root+'/hub.sqlite',{readOnly:true})
+ const row=db.prepare('SELECT album_key FROM albums WHERE name=?').get(name)
+ db.close();return row?.album_key||null
+ }
+ // Álbum preenchido sem key ainda: nenhum link automático (nada quebra).
+ const created=await call('@create',{title:'Auto',album:'AutoLink',days:2,gb:1})
+ assert.equal(created.notice,'')
+ assert.equal(created.links[0].album_url,'','sem key, dashboard sem album_url')
+ link=created.links[0].id
+ assert.equal((await call('info')).shareUrl,'','antes do 1º upload, sem link automático')
+ // Primeiro upload cria o álbum e guarda a key: /status e /info passam a
+ // expor a URL automática, sem share_url manual.
+ const b1=Buffer.alloc(64,61);b1.set([255,216,255])
+ assert.equal((await sendFile('auto1.jpg',b1)).state,'confirmado')
+ const autoUrl='https://photos.google.com/album/AF1QipAutoLink'
+ assert.equal((await call('status')).shareUrl,autoUrl,'/status expõe link automático após criar álbum')
+ assert.equal((await call('info')).shareUrl,autoUrl)
+ assert.equal((await call('@dashboard')).links.find(x=>x.id===link).album_url,autoUrl)
+ // share_url manual tem prioridade sobre o automático.
+ await call('@edit',{id:link,title:'Auto',album:'AutoLink',days:null,gb:1,shareUrl:'https://photos.app.goo.gl/manual1'})
+ assert.equal((await call('info')).shareUrl,'https://photos.app.goo.gl/manual1','manual vence o automático')
+ await call('@edit',{id:link,title:'Auto',album:'AutoLink',days:null,gb:1,shareUrl:''})
+ assert.equal((await call('info')).shareUrl,autoUrl,'sem manual, volta o automático')
+ // Nome de álbum repetido: aviso informativo de mesmo destino, sem bloquear.
+ const dup=await call('@create',{title:'Auto2',album:'autolink',days:2,gb:1})
+ assert.match(dup.notice,/MESMO álbum/)
+ const dupLink=dup.links[0].id
+ // Álbum vazio: nenhum link automático.
+ const empty=await call('@create',{title:'SemAlbumAuto',album:'',days:2,gb:1})
+ link=empty.links[0].id
+ assert.equal((await call('info')).shareUrl,'','álbum vazio = sem link automático')
+ // Renomear mantém a key/destino e não quebra o outro link do nome antigo.
+ link=created.links[0].id
+ const renamed=await call('@edit',{id:link,title:'Auto',album:'Renomeado',days:null,gb:1,shareUrl:''})
+ assert.match(renamed.notice,/mesmo destino/)
+ assert.match(renamed.notice,/título lá dentro não muda/)
+ assert.equal(albumKeyOf('renomeado'),'AF1QipAutoLink','key copiada para o novo nome')
+ assert.equal(albumKeyOf('autolink'),'AF1QipAutoLink','mapeamento antigo preservado')
+ assert.equal((await call('info')).shareUrl,autoUrl,'link renomeado aponta para o mesmo álbum')
+ const b2=Buffer.alloc(64,62);b2.set([255,216,255])
+ assert.equal((await sendFile('auto2.jpg',b2)).state,'confirmado')
+ let calls=fs.readFileSync(root+'/cli-args.log','utf8').trim().split('\n').map(JSON.parse)
+ assert.equal(calls.at(-1)[calls.at(-1).indexOf('--album')+1],'AF1QipAutoLink','upload pós-renomear usa a mesma key')
+ link=dupLink
+ const b3=Buffer.alloc(64,63);b3.set([255,216,255])
+ assert.equal((await sendFile('auto3.jpg',b3)).state,'confirmado')
+ calls=fs.readFileSync(root+'/cli-args.log','utf8').trim().split('\n').map(JSON.parse)
+ assert.equal(calls.at(-1)[calls.at(-1).indexOf('--album')+1],'AF1QipAutoLink','outro link do nome antigo continua no mesmo álbum')
+ link=savedLink
+ })
+ await t.test('/check: duplicada com prova, sem bytes e sem cota; sem prova não marca',async()=>{
+ const sha=b=>crypto.createHash('sha256').update(b).digest('hex')
+ const dashBefore=await call('@dashboard')
+ const linkBefore=dashBefore.links.find(x=>x.id===link)
+ const proof=dashBefore.jobs.find(j=>j.name==='viagem.jpg'&&j.state==='confirmado')
+ assert.ok(proof&&proof.mediakey,'job-prova confirmado com mediakey')
+ const jobsBefore=dashBefore.jobs.length
+ // Com prova (mediakey): marca duplicado sem subir bytes.
+ const dup=await call('check',{name:'viagem-copia.jpg',size:buf.length,hash:sha(buf),deviceId:'dev-check-123',deviceName:'Android · Chrome'})
+ assert.equal(dup.duplicate,true);assert.equal(dup.state,'duplicado')
+ assert.equal(dup.album,'Manual');assert.match(dup.shareUrl,/AF1QipManual123/)
+ assert.ok(!fs.existsSync(root+'/'+dup.id),'nenhum byte gravado para a duplicada')
+ let dash=await call('@dashboard')
+ const dupJob=dash.jobs.find(j=>j.id===dup.id)
+ assert.equal(dupJob.state,'duplicado');assert.equal(dupJob.note,proof.id,'note = id do job-prova')
+ assert.equal(dupJob.off,buf.length);assert.equal(dupJob.device_id,'dev-check-123')
+ const db1=new DatabaseSync(root+'/hub.sqlite',{readOnly:true})
+ assert.equal(db1.prepare('SELECT digest FROM jobs WHERE id=?').get(dup.id).digest,null,'digest NULL (índice único)')
+ db1.close()
+ // Não consome cota: arquivos/bytes do link iguais aos de antes.
+ const linkAfter=dash.links.find(x=>x.id===link)
+ assert.equal(linkAfter.files,linkBefore.files,'duplicada não conta como arquivo na cota')
+ assert.equal(linkAfter.used,linkBefore.used,'duplicada não conta bytes na cota')
+ // Repetir o /check continua apontando para a prova original.
+ const dup2=await call('check',{name:'viagem.jpg',size:buf.length,hash:sha(buf)})
+ assert.equal(dup2.duplicate,true)
+ dash=await call('@dashboard')
+ assert.equal(dash.jobs.find(j=>j.id===dup2.id).note,proof.id)
+ // Sem prova: duplicate:false e nenhum job novo.
+ const unknown=Buffer.alloc(64,77);unknown.set([255,216,255])
+ assert.deepEqual(await call('check',{name:'nova.jpg',size:unknown.length,hash:sha(unknown)}),{duplicate:false})
+ // Tamanho diferente do job-prova também não marca.
+ assert.deepEqual(await call('check',{name:'viagem.jpg',size:buf.length+1,hash:sha(buf)}),{duplicate:false})
+ // Validações iguais às do /start + hash sha256 hex minúsculo.
+ await call('check',{name:'a.exe',size:64,hash:sha(unknown)},400)
+ await call('check',{name:'a.jpg',size:5,hash:sha(unknown)},400)
+ await call('check',{name:'a.jpg',size:64,hash:sha(unknown).toUpperCase()},400)
+ await call('check',{name:'a.jpg',size:64,hash:'xyz'},400)
+ await call('check',{name:'a.jpg',size:64},400)
+ // Prova fraca não marca: duplicado/cópia com digest, confirmado sem
+ // mediakey e sem note de duplicado remoto. Prova forte alternativa:
+ // confirmado note='já estava no Google Fotos' mesmo sem mediakey.
+ const db=new DatabaseSync(root+'/hub.sqlite')
+ const insert=(id2,state,note,mediakey,content)=>db.prepare(
+  'INSERT INTO jobs(id,link,name,size,off,state,updated,digest,note,mediakey,device_id,device_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
+  .run(id2,link,id2,content.length,content.length,state,Math.floor(Date.now()/1000),sha(content),note,mediakey,'dev-sintetico-1','Sintético')
+ const cDup=Buffer.alloc(64,81),cCopia=Buffer.alloc(64,82),cSemProva=Buffer.alloc(64,83),cRemota=Buffer.alloc(64,84)
+ insert('sint-duplicado.jpg','duplicado','qualquer','key-x',cDup)
+ insert('sint-copia.jpg','cópia','limpo','key-x',cCopia)
+ insert('sint-sem-prova.jpg','confirmado','salvo no álbum','',cSemProva)
+ insert('sint-remota.jpg','confirmado','já estava no Google Fotos',null,cRemota)
+ db.close()
+ for(const c of [cDup,cCopia,cSemProva])
+  assert.deepEqual(await call('check',{name:'x.jpg',size:c.length,hash:sha(c)}),{duplicate:false},'sem prova real não marca')
+ const remota=await call('check',{name:'remota2.jpg',size:cRemota.length,hash:sha(cRemota)})
+ assert.equal(remota.duplicate,true,'note de duplicado remoto confirmado é prova')
+ dash=await call('@dashboard')
+ assert.equal(dash.jobs.find(j=>j.id===remota.id).note,'sint-remota.jpg')
+ // Histórico por link confere com o banco, pela definição documentada.
+ const db2=new DatabaseSync(root+'/hub.sqlite',{readOnly:true})
+ const expected={
+ confirmedFiles:db2.prepare("SELECT count(*) n FROM jobs WHERE link=? AND state='confirmado'").get(link).n,
+ devices:db2.prepare("SELECT count(DISTINCT device_id) n FROM jobs WHERE link=? AND state!='expirado' AND device_id IS NOT NULL AND device_id!=''").get(link).n,
+ savedBytes:db2.prepare("SELECT coalesce(sum(size),0) n FROM jobs WHERE link=? AND state='confirmado'").get(link).n,
+ lastAt:db2.prepare('SELECT max(updated) n FROM jobs WHERE link=?').get(link).n}
+ db2.close()
+ assert.deepEqual(dash.links.find(x=>x.id===link).history,expected)
+ assert.ok(expected.confirmedFiles>0&&expected.devices>=2&&expected.savedBytes>0&&expected.lastAt>0)
+ // Link novo, sem jobs: histórico zerado com lastAt null.
+ const fresh=await call('@create',{title:'HistoricoVazio',album:'',days:2,gb:1})
+ assert.deepEqual(fresh.links[0].history,{confirmedFiles:0,devices:0,savedBytes:0,lastAt:null})
+ assert.ok(dash.jobs.length>jobsBefore)
  })
  await t.test('deduplicação e revogação',async()=>{
  id=(await call('start',meta)).id

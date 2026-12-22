@@ -401,6 +401,20 @@ public class MainActivity extends Activity {
         linkShareField = field(column, "Link do álbum compartilhado (opcional)", "", false);
         linkShareField.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_VARIATION_URI);
+        column.addView(text(
+                "Com o álbum preenchido, o link do álbum entra sozinho na "
+                        + "página da pessoa assim que o álbum existir (após "
+                        + "o primeiro upload) — o campo acima é opcional e "
+                        + "tem prioridade. Para a pessoa ver sem login, "
+                        + "compartilhe o álbum uma vez no Google Fotos "
+                        + "(botão \"Abrir/compartilhar álbum\" na lista). "
+                        + "Para as fotos caírem num álbum que já existe, "
+                        + "cole a URL longa da página do álbum "
+                        + "(photos.google.com/album/AF1Qip…). Link curto "
+                        + "(photos.app.goo.gl) só serve para ver — não "
+                        + "identifica o álbum e o envio pode criar outro "
+                        + "com o mesmo nome.",
+                13, false));
         linkDaysField = field(column, "Validade em dias", "7", true);
         linkGbField = field(column, "Limite em GiB", "5", true);
         Button createButton = new Button(this);
@@ -551,7 +565,9 @@ public class MainActivity extends Activity {
         linkShareField.setText("");
         String url = linkUrl(link);
         copyText(url);
+        String shareWarning = link.notice;
         statusView.setText("Link criado e copiado:\n" + url
+                + (shareWarning.isEmpty() ? "" : "\n\n" + shareWarning)
                 + (!PortalServer.isPortalRunning()
                         ? "\n\n⚠️ O portal não está aberto agora, então o "
                                 + "link ainda não abre. Ligue o servidor e "
@@ -563,6 +579,135 @@ public class MainActivity extends Activity {
                                 : ""));
         refreshPanel();
         showQrCode(link);
+    }
+
+    private Button editLinkButton(HubDb.Link link) {
+        Button edit = new Button(this);
+        edit.setText("Editar");
+        edit.setOnClickListener(v -> showEditLink(link));
+        return edit;
+    }
+
+    /**
+     * Abre o álbum no Google Fotos para o dono compartilhar uma vez
+     * (o gotohp não compartilha sozinho). Sem key ainda — álbum só é
+     * criado no primeiro upload — o botão explica em vez de abrir.
+     */
+    private Button openAlbumButton(HubDb.Link link) {
+        Button open = new Button(this);
+        open.setText("Abrir/compartilhar álbum");
+        String albumUrl = HubDb.get(this).albumUrlFor(link.album);
+        open.setOnClickListener(v -> {
+            if (albumUrl.isEmpty()) {
+                statusView.setText("O álbum \"" + link.album + "\" ainda "
+                        + "não foi criado no Google Fotos: este botão fica "
+                        + "disponível após o primeiro upload confirmado. "
+                        + "Depois, abra o álbum e compartilhe uma vez no "
+                        + "Google Fotos para a pessoa ver sem login.");
+                return;
+            }
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW,
+                        Uri.parse(albumUrl)));
+            } catch (Exception e) {
+                copyText(albumUrl);
+                statusView.setText("Não consegui abrir o álbum; link "
+                        + "copiado:\n" + albumUrl);
+            }
+        });
+        return open;
+    }
+
+    /**
+     * Editar link já criado: título, álbum, validade (dias de hoje;
+     * vazio mantém), cota e link do álbum compartilhado. O token não
+     * muda, jobs antigos ficam e álbum novo vale para uploads futuros.
+     */
+    private void showEditLink(HubDb.Link link) {
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(8), dp(20), dp(8));
+        EditText titleField = field(content,
+                "Nome do evento (vazio = Envio de fotos)", link.title, false);
+        EditText albumField = field(content,
+                "Álbum (vazio = sem álbum)", link.album, false);
+        EditText shareField = field(content,
+                "Link do álbum compartilhado (opcional)",
+                link.shareUrl == null ? "" : link.shareUrl, false);
+        shareField.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_URI);
+        content.addView(text(
+                "Com álbum preenchido, o link do álbum entra sozinho na "
+                        + "página da pessoa após o primeiro upload; este "
+                        + "campo é opcional e tem prioridade. URL longa "
+                        + "(photos.google.com/album/AF1Qip…) faz os envios "
+                        + "caírem nesse álbum. Renomear o álbum mantém o "
+                        + "mesmo destino; o título no Google Fotos não "
+                        + "muda sozinho.",
+                13, false));
+        EditText daysField = field(content,
+                "Validade em dias a partir de hoje (vazio = manter)",
+                "", true);
+        EditText gbField = field(content, "Limite em GiB",
+                String.valueOf(Math.max(1, link.cap / HubEngine.GIB)), true);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content);
+        new AlertDialog.Builder(this)
+                .setTitle("Editar link")
+                .setMessage("O endereço do link não muda: quem já recebeu "
+                        + "continua usando. Mudança de álbum vale para os "
+                        + "próximos envios.")
+                .setView(scroll)
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Salvar", (dialog, which) -> {
+                    String title = titleField.getText().toString().trim();
+                    if (title.isEmpty()) title = "Envio de fotos";
+                    String album = albumField.getText().toString().trim();
+                    String shareUrl = HubDb.normalizeShareUrl(
+                            shareField.getText().toString());
+                    if (shareUrl == null) {
+                        statusView.setText("Link do álbum compartilhado "
+                                + "inválido: precisa ser um endereço https "
+                                + "válido, sem espaços e com até 500 "
+                                + "caracteres — ou deixe vazio. Nada foi "
+                                + "alterado.");
+                        return;
+                    }
+                    String daysText = daysField.getText().toString().trim();
+                    Integer days = null;
+                    int gb;
+                    try {
+                        if (!daysText.isEmpty()) {
+                            days = Integer.parseInt(daysText);
+                        }
+                        gb = Integer.parseInt(
+                                gbField.getText().toString().trim());
+                    } catch (NumberFormatException e) {
+                        statusView.setText("Dias e GiB precisam ser "
+                                + "números. Nada foi alterado.");
+                        return;
+                    }
+                    if (title.length() > 80 || album.length() > 80
+                            || album.equalsIgnoreCase("AUTO")
+                            || (days != null && (days < 1 || days > 365))
+                            || gb < 1 || gb > 100) {
+                        statusView.setText("Confira o link: nome até 80 "
+                                + "caracteres, álbum diferente de AUTO, "
+                                + "1–365 dias (ou vazio para manter) e "
+                                + "1–100 GiB. Nada foi alterado.");
+                        return;
+                    }
+                    String warning = HubDb.get(this).updateLink(link.id,
+                            title, album, days, gb, shareUrl);
+                    statusView.setText(warning != null
+                            ? "Link atualizado: " + title
+                                    + " (o endereço continua o mesmo)."
+                                    + (warning.isEmpty()
+                                            ? "" : "\n\n" + warning)
+                            : "Esse link não existe mais; nada foi alterado.");
+                    refreshPanel();
+                })
+                .show();
     }
 
     /** QR code grande do link completo (base atual + fragmento com token). */
@@ -665,7 +810,9 @@ public class MainActivity extends Activity {
         if (serverStatusView == null) return;
         boolean on = HubService.preferenceOn(this);
         serverToggleButton.setText(on ? "Desligar servidor" : "Ligar servidor");
-        boolean tunnelOn = TunnelManager.isRunning() || TunnelManager.isStarting();
+        boolean tunnelOn = TunnelManager.isRunning()
+                || TunnelManager.isStarting()
+                || TunnelManager.isReconnecting();
         tunnelToggleButton.setText(tunnelOn
                 ? "Desligar túnel público" : "Ligar túnel público");
         StringBuilder status = new StringBuilder();
@@ -700,6 +847,14 @@ public class MainActivity extends Activity {
         } else if (!TunnelManager.publicUrl().isEmpty()) {
             status.append("\nTúnel público: ").append(TunnelManager.publicUrl());
         }
+        if (TunnelManager.isReconnecting()) {
+            status.append("\n🔄 Túnel caiu; religando sozinho em ")
+                    .append(TunnelManager.reconnectInSeconds())
+                    .append("s (tentativa ")
+                    .append(TunnelManager.retryAttempt()).append(").");
+        } else if (!TunnelManager.reconnectNote().isEmpty()) {
+            status.append("\n").append(TunnelManager.reconnectNote());
+        }
         serverStatusView.setText(status.toString());
         refreshWarnings();
 
@@ -728,11 +883,18 @@ public class MainActivity extends Activity {
         for (HubDb.Link link : db.listLinks()) {
             boolean active = link.active == 1 && link.expires > HubDb.now();
             long[] usage = db.linkUsage(link.id);
+            long[] history = db.linkHistory(link.id);
             String detail = link.title + " · " + (link.album.isEmpty() ? "sem álbum (biblioteca)" : "álbum: " + link.album)
                     + (link.shareUrl != null && !link.shareUrl.isEmpty()
                             ? "\nÁlbum compartilhado: " + link.shareUrl : "")
                     + "\n"
                     + usage[0] + " arquivo(s) · " + formatBytes(usage[1])
+                    + "\nHistórico: " + history[0] + " confirmado(s) · "
+                    + history[1] + " aparelho(s) · "
+                    + formatBytes(history[2]) + " salvos"
+                    + (history[3] > 0 ? " · último envio "
+                            + format.format(new Date(history[3] * 1000))
+                            : " · nenhum envio ainda")
                     + " de " + link.cap / HubEngine.GIB + " GiB · "
                     + (active ? "até " + format.format(new Date(link.expires * 1000))
                             : "Encerrado");
@@ -762,6 +924,8 @@ public class MainActivity extends Activity {
                     startActivity(Intent.createChooser(intent, "Compartilhar link"));
                 });
                 row.addView(share);
+                row.addView(editLinkButton(link));
+                if (!link.album.isEmpty()) row.addView(openAlbumButton(link));
                 Button revoke = new Button(this);
                 revoke.setText("Revogar");
                 revoke.setOnClickListener(v -> new AlertDialog.Builder(this)
@@ -780,6 +944,8 @@ public class MainActivity extends Activity {
             } else {
                 closedCount++;
                 closedLinksLayout.addView(text(detail, 15, false));
+                row.addView(editLinkButton(link));
+                if (!link.album.isEmpty()) row.addView(openAlbumButton(link));
                 Button reactivate = new Button(this);
                 reactivate.setText("Reativar");
                 reactivate.setOnClickListener(v -> {
@@ -972,6 +1138,7 @@ public class MainActivity extends Activity {
         boolean tunnelWarning = false;
         String tunnelError = TunnelManager.lastError();
         if (!TunnelManager.isRunning() && !TunnelManager.isStarting()
+                && !TunnelManager.isReconnecting()
                 && !tunnelError.isEmpty()
                 && !tunnelError.equals(dismissedTunnelError)) {
             tunnelWarning = true;

@@ -14,3 +14,6 @@
 .delete-item{width:76px;text-align:center;font-size:11px;color:#55695f}
 .delete-item img{width:64px;height:64px;object-fit:cover;border-radius:12px;display:block;margin:0 auto 4px}
 .delete-item span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+#create small.help{flex:1 1 100%;font-weight:400;letter-spacing:0;color:#55695f;font-size:13px;line-height:1.45}
+#wakeNote{font-weight:700;color:#23725b;background:#e2eee3;border-radius:12px;padding:10px 14px;margin:16px 0 0}

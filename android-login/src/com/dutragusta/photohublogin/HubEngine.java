@@ -577,6 +577,7 @@ final class HubEngine {
                 db.updateJob(job.id, values);
             }
             clean();
+            notifyBatchResult(batch);
         } catch (Exception e) {
             for (HubDb.Job job : batch) {
                 HubDb.Job current = db.getJob(job.id);
@@ -592,6 +593,35 @@ final class HubEngine {
             }
         } finally {
             deleteRecursively(stage);
+        }
+    }
+
+    /** Notifica conclusão total do link ou problema novo (anti-spam). */
+    private void notifyBatchResult(List<HubDb.Job> batch) {
+        java.util.Set<String> links = new HashSet<>();
+        for (HubDb.Job job : batch) links.add(job.link);
+        for (String linkId : links) {
+            HubDb.Link link = db.getLink(linkId);
+            String title = link == null ? "Envio de fotos" : link.title;
+            boolean problem = false;
+            for (HubDb.Job job : batch) {
+                if (!job.link.equals(linkId)) continue;
+                HubDb.Job fresh = db.getJob(job.id);
+                if (fresh != null && ("falha".equals(fresh.state)
+                        || "revisar".equals(fresh.state))) {
+                    problem = true;
+                }
+            }
+            if (problem) {
+                HubNotifier.linkProblem(context, linkId, title,
+                        "um arquivo falhou ou precisa de revisão no app.");
+            } else if (db.pendingCount(linkId) == 0) {
+                long[] history = db.linkHistory(linkId);
+                if (history[0] > 0) {
+                    HubNotifier.linkFinished(context, linkId, title,
+                            history[0], history[2]);
+                }
+            }
         }
     }
 

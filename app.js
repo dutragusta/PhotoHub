@@ -24,8 +24,24 @@ function row(parent,title,desc){
  d.append(el('em',desc));r.append(d);$(parent).append(r);return r
 }
 const fmtBytes=n=>n>=2**30?(n/2**30).toFixed(2)+' GiB':(n/2**20).toFixed(2)+' MiB'
+let editingId=null
+function startEdit(l){
+ editingId=l.id
+ $('title').value=l.title||'';$('albumName').value=l.album||''
+ $('shareUrl').value=l.share_url||'';$('days').value=''
+ $('gb').value=Math.max(1,Math.round((l.cap||0)/2**30))
+ $('createButton').textContent='Salvar alterações'
+ $('cancelEdit').hidden=false
+ $('error').textContent='Editando "'+l.title+'": o endereço do link não muda. Dias vazio mantém a validade atual.'
+ $('create').scrollIntoView({behavior:'smooth'})
+}
+function stopEdit(){
+ editingId=null;$('create').reset();$('days').value=7;$('gb').value=5
+ $('createButton').textContent='Criar link';$('cancelEdit').hidden=true
+}
 async function dashboard(url='dashboard',args={}){
  const d=await api(url,{...args,page})
+ if(d.notice)$('error').textContent=d.notice
  $('login').hidden=true;$('panel').hidden=false
  $('service').textContent=(d.enabled?'CLI habilitado':'Backup pausado · confira o CLI e PH_BACKUP')+(d.base.startsWith('http:')?' · Links válidos apenas neste aparelho':'')
  for(const id of ['stats','links','closedLinks','jobs'])$(id).replaceChildren()
@@ -33,13 +49,18 @@ async function dashboard(url='dashboard',args={}){
  for(const l of d.links){
  const active=l.active&&l.expires*1000>Date.now()
  const usage=(l.files||0)+' arquivo(s) · '+fmtBytes(l.used||0)+' de '+(l.cap/2**30)+' GiB'
- const r=row(active?'links':'closedLinks',l.title,(l.album?'Álbum: '+l.album:'Sem álbum (biblioteca)')+' · '+usage+' · '+(active?'até '+new Date(l.expires*1000).toLocaleString('pt-BR'):'Encerrado'))
+ const hist=l.history?' · Histórico: '+(l.history.confirmedFiles||0)+' confirmado(s) · '+(l.history.devices||0)+' dispositivo(s) · '+fmtBytes(l.history.savedBytes||0)+' salvos · última atividade '+(l.history.lastAt?new Date(l.history.lastAt*1000).toLocaleString('pt-BR'):'—'):''
+ const r=row(active?'links':'closedLinks',l.title,(l.album?'Álbum: '+l.album:'Sem álbum (biblioteca)')+' · '+usage+hist+' · '+(active?'até '+new Date(l.expires*1000).toLocaleString('pt-BR'):'Encerrado'))
  if(active)r.append(button('Copiar link',async()=>{
  const value=d.base+'/#'+l.id
  try{await navigator.clipboard.writeText(value);$('error').textContent='Link copiado'}catch{prompt('Copie o link',value)}
- }),button('Revogar',()=>confirm('Encerrar os envios deste link? Ele vai para Links encerrados.')&&dashboard('revoke',{id:l.id})))
- if(active&&validShareUrl(l.share_url))r.append(shareAnchor(validShareUrl(l.share_url),'Ver álbum compartilhado','soft share-link'))
- if(!active)r.append(button('Reativar',()=>dashboard('reactivate',{id:l.id})),
+ }),button('Editar',async()=>startEdit(l)),
+ button('Revogar',()=>confirm('Encerrar os envios deste link? Ele vai para Links encerrados.')&&dashboard('revoke',{id:l.id})))
+ if(l.album&&validShareUrl(l.album_url))r.append(shareAnchor(validShareUrl(l.album_url),'Abrir/compartilhar álbum','soft share-link'))
+ else if(l.album){const b=button('Abrir/compartilhar álbum',async()=>{$('error').textContent='O álbum "'+l.album+'" ainda não foi criado no Google Fotos: o botão fica disponível após o primeiro upload confirmado. Depois, abra o álbum e compartilhe uma vez no Google Fotos para a pessoa ver sem login.'});b.title='Disponível após o primeiro upload';r.append(b)}
+ if(active&&validShareUrl(l.share_url)&&validShareUrl(l.share_url)!==validShareUrl(l.album_url))r.append(shareAnchor(validShareUrl(l.share_url),'Ver álbum compartilhado','soft share-link'))
+ if(!active)r.append(button('Editar',async()=>startEdit(l)),
+ button('Reativar',()=>dashboard('reactivate',{id:l.id})),
  button('Excluir',()=>confirm('Excluir este link definitivamente? Os arquivos já recebidos não são apagados.')&&dashboard('delete-link',{id:l.id})))
  }
  if(!$('links').children.length)$('links').append(el('p','Nenhum link ativo.'))
@@ -102,6 +123,66 @@ function deviceInfo(){
  else if(/Safari\//.test(ua))browser='Safari'
  return {deviceId:id,deviceName:browser?platform+' · '+browser:platform}
 }
+// SHA-256 incremental em JS puro: crypto.subtle.digest não aceita partes
+// e nem existe em HTTP na rede local. Lendo o arquivo em fatias, qualquer
+// tamanho (até 4 GiB) é hasheado sem carregar tudo na memória, para o
+// /check detectar duplicada antes de subir bytes. Custo honesto: hashear
+// um arquivo grande leva tempo no aparelho (o card mostra o %).
+const SHA256_K=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]
+function createSha256(){
+ let h=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]
+ let pending=new Uint8Array(0),total=0
+ const w=new Int32Array(64)
+ function block(bytes,off){
+ for(let i=0;i<16;i++)w[i]=(bytes[off+i*4]<<24)|(bytes[off+i*4+1]<<16)|(bytes[off+i*4+2]<<8)|bytes[off+i*4+3]
+ for(let i=16;i<64;i++){
+ const x=w[i-15],y=w[i-2]
+ const s0=((x>>>7)|(x<<25))^((x>>>18)|(x<<14))^(x>>>3)
+ const s1=((y>>>17)|(y<<15))^((y>>>19)|(y<<13))^(y>>>10)
+ w[i]=(w[i-16]+s0+w[i-7]+s1)|0
+ }
+ let [a,b,c,d,e,f,g,hh]=h
+ for(let i=0;i<64;i++){
+ const S1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7))
+ const ch=(e&f)^(~e&g)
+ const t1=(hh+S1+ch+SHA256_K[i]+w[i])|0
+ const S0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10))
+ const maj=(a&b)^(a&c)^(b&c)
+ const t2=(S0+maj)|0
+ hh=g;g=f;f=e;e=(d+t1)|0;d=c;c=b;b=a;a=(t1+t2)|0
+ }
+ h=[(h[0]+a)|0,(h[1]+b)|0,(h[2]+c)|0,(h[3]+d)|0,(h[4]+e)|0,(h[5]+f)|0,(h[6]+g)|0,(h[7]+hh)|0]
+ }
+ return {
+ update(bytes){
+ total+=bytes.length
+ let data=bytes
+ if(pending.length){data=new Uint8Array(pending.length+bytes.length);data.set(pending);data.set(bytes,pending.length)}
+ let off=0
+ while(off+64<=data.length){block(data,off);off+=64}
+ pending=data.slice(off)
+ },
+ digestHex(){
+ const padLen=pending.length<56?56-pending.length:120-pending.length
+ const final=new Uint8Array(pending.length+padLen+8)
+ final.set(pending);final[pending.length]=0x80
+ const view=new DataView(final.buffer)
+ view.setUint32(final.length-8,Math.floor(total*8/2**32))
+ view.setUint32(final.length-4,(total<<3)>>>0)
+ for(let off=0;off<final.length;off+=64)block(final,off)
+ return h.map(x=>(x>>>0).toString(16).padStart(8,'0')).join('')
+ }}
+}
+async function hashFileSha256(file,sliceBytes=4*1024*1024,onProgress,isCancelled){
+ const hasher=createSha256()
+ for(let off=0;off<file.size;off+=sliceBytes){
+ if(isCancelled&&isCancelled())throw Object.assign(Error('Cancelado'),{cancelled:true})
+ const end=Math.min(file.size,off+sliceBytes)
+ hasher.update(new Uint8Array(await file.slice(off,end).arrayBuffer()))
+ if(onProgress)onProgress(end,file.size)
+ }
+ return hasher.digestHex()
+}
 // Uploads persistem após atualizar a página: guardamos id/nome/tamanho por
 // link e recriamos os cards consultando /status.
 const uploadsKey='ph-uploads:'+link
@@ -143,8 +224,12 @@ const cards=new Map()
 
 const sessionCards=new Set()
 let portalShareUrl='',completionGuideOpen=false
-// Link do álbum compartilhado é manual (o gotohp não gera um): só https
-// válida, sem espaços, até 500 caracteres. Retorna '' quando inválido/vazio.
+// Link do álbum na página da pessoa: share_url manual tem prioridade;
+// sem ele, com álbum preenchido e key conhecida, o servidor manda
+// automaticamente a URL do álbum no /info e no /status (aparece assim que
+// o primeiro upload cria o álbum, sem recarregar). O gotohp não
+// compartilha o álbum: para a pessoa ver sem login, o dono compartilha
+// uma vez no Google Fotos. Só https válida; '' quando inválido/vazio.
 function validShareUrl(value){
  if(typeof value!=='string')return ''
  const url=value.trim()
@@ -349,7 +434,7 @@ function uploadCard(name,size,file,savedThumb){
  return card
 }
 async function cancelUpload(card){
- card.cancelled=true;card.rate=0;renderSessionSpeed()
+ card.cancelled=true;card.rate=0;renderSessionSpeed();refreshWakeLock()
  if(card.controller)card.controller.abort()
  if(!card.id){card.status.textContent='Cancelado';card.cancel.hidden=true;updateCompletion();return}
  try{
@@ -381,6 +466,7 @@ async function confirmSaved(card){
  await sleep(3000);continue
  }
  if(st.size)card.size=st.size
+ if(st.shareUrl&&st.shareUrl!==portalShareUrl){portalShareUrl=st.shareUrl;updateCompletion()}
  const done=finalMessage(st)
  if(done){
  card.done=finalKind(st)==='done';card.problem=!card.done
@@ -430,6 +516,31 @@ async function upload(f,chunk,card){
  }
  }
  if(!id){
+ // Duplicada sem subir bytes: hasheia em fatias e pergunta ao /check.
+ // Se o hash ou o /check falharem, segue o fluxo normal de upload.
+ status.textContent='Verificando…'
+ let duplicate=null
+ try{
+ const hash=await hashFileSha256(f,4*1024*1024,(done,total)=>{
+ if(!card.cancelled)status.textContent='Verificando… '+(total?Math.floor(done/total*100):100)+'%'
+ },()=>card.cancelled)
+ if(card.cancelled)throw Object.assign(Error('Cancelado'),{cancelled:true})
+ const checked=await api('check',{name:f.name,size:f.size,hash,...deviceInfo()})
+ if(checked&&checked.duplicate&&checked.id)duplicate=checked
+ }catch(e){
+ if(e.cancelled||card.cancelled)throw Object.assign(Error('Cancelado'),{cancelled:true})
+ }
+ if(duplicate){
+ card.id=duplicate.id
+ const previous=cards.get(duplicate.id)
+ if(previous&&previous!==card){sessionCards.delete(previous);releaseCard(previous);if(previous.row.remove)previous.row.remove()}
+ cards.set(duplicate.id,card)
+ rememberUpload({id:duplicate.id,name:f.name,size:f.size,ts:Date.now(),state:'confirmado',thumb:card.thumbData||undefined})
+ if(duplicate.shareUrl)portalShareUrl=duplicate.shareUrl
+ card.done=true;card.problem=false;card.rate=0;bar.value=f.size
+ status.textContent='✅ Já estava salvo — pode apagar do celular'
+ card.cancel.hidden=true;renderSessionSpeed();updateCompletion();return
+ }
  id=(await api('start',{name:f.name,size:f.size,...deviceInfo()})).id
  card.id=id;localStorage.setItem(cache,JSON.stringify({id,hashes}))
  }
@@ -471,14 +582,43 @@ async function upload(f,chunk,card){
 // a confirmação no Google Fotos roda fora da fila e não segura vaga.
 const pendingUploads=[]
 let activeUploads=0
+// Wake Lock: tenta manter a tela ligada enquanto houver upload na fila ou
+// enviando (a confirmação no Google Fotos roda fora e não segura a tela).
+// Nem todo navegador/contexto permite (ex.: HTTP na rede local, iOS antigo):
+// falha em silêncio e o aviso na página continua valendo. Se o sistema
+// soltar o lock (ex.: trocou de aba), reobtém ao voltar a ficar visível.
+let wakeSentinel=null,wakeRequesting=false
+const wakeWanted=()=>pendingUploads.some(p=>!p.card.cancelled)||activeUploads>0
+async function refreshWakeLock(){
+ const wanted=wakeWanted()
+ const note=$('wakeNote');if(note)note.hidden=!wanted
+ if(!wanted){
+ const sentinel=wakeSentinel;wakeSentinel=null
+ try{await sentinel?.release()}catch{}
+ return
+ }
+ if(wakeSentinel||wakeRequesting||!globalThis.navigator?.wakeLock?.request)return
+ wakeRequesting=true
+ try{
+ const sentinel=await navigator.wakeLock.request('screen')
+ if(!wakeWanted()){try{await sentinel.release()}catch{}return}
+ wakeSentinel=sentinel
+ sentinel.addEventListener?.('release',()=>{if(wakeSentinel===sentinel)wakeSentinel=null})
+ }catch{}finally{wakeRequesting=false}
+}
+if(typeof document!=='undefined'&&document.addEventListener)
+ document.addEventListener('visibilitychange',()=>{
+ if(document.visibilityState?document.visibilityState==='visible':!document.hidden)refreshWakeLock()
+ })
 function pumpUploads(){
  while(activeUploads<3&&pendingUploads.length){
  const next=pendingUploads.shift()
  activeUploads++
  upload(next.file,next.chunk,next.card).catch(()=>{}).finally(()=>{
- activeUploads--;renderSessionSpeed();pumpUploads()
+ activeUploads--;renderSessionSpeed();pumpUploads();refreshWakeLock()
  })
  }
+ refreshWakeLock()
 }
 function enqueue(files,chunk){
  for(const f of files){
@@ -486,7 +626,7 @@ function enqueue(files,chunk){
  card.status.textContent='Na fila…'
  pendingUploads.push({file:f,chunk,card})
  }
- pumpUploads()
+ refreshWakeLock();pumpUploads()
 }
 function restoreUploads(){
  const saved=savedUploads()
@@ -506,7 +646,13 @@ if(admin){
  key=(await api('login',{password:$('pass').value})).key
  sessionStorage.keyPH=key;$('pass').value='';$('error').textContent='';await dashboard()
  }catch(e){error(e)}}
- $('create').onsubmit=e=>{e.preventDefault();dashboard('create',{title:$('title').value,album:$('albumName').value,shareUrl:$('shareUrl')?.value||'',days:+$('days').value,gb:+$('gb').value}).then(()=>$('create').reset()).catch(error)}
+ $('cancelEdit').onclick=()=>stopEdit()
+ $('create').onsubmit=e=>{e.preventDefault()
+ const daysValue=$('days').value.trim()
+ const payload={title:$('title').value,album:$('albumName').value,shareUrl:$('shareUrl')?.value||'',days:daysValue===''?null:+daysValue,gb:+$('gb').value}
+ if(editingId)dashboard('edit',{id:editingId,...payload}).then(()=>{const notice=$('error').textContent;stopEdit();if(notice)$('error').textContent=notice}).catch(error)
+ else if(payload.days===null)error(Error('Informe a validade em dias (1–365).'))
+ else dashboard('create',payload).then(()=>stopEdit()).catch(error)}
  $('logout').onclick=async()=>{await api('logout');sessionStorage.removeItem('keyPH');location.reload()}
  $('prev').onclick=()=>{page--;dashboard().catch(error)}
  $('next').onclick=()=>{page++;dashboard().catch(error)}

@@ -2,7 +2,7 @@
 
 Portal de recebimento privado por convite. O Node.js roda no Termux e usa SQLite integrado. O adaptador chama o gotohp-cli em Debian ARM64 via PRoot, que executa programas Linux no Android sem root. O pacote contém o código do PhotoHub. O CLI é um projeto independente baixado e compilado no aparelho.
 
-## Modo standalone: tudo no APK, sem Termux (2.4)
+## Modo standalone: tudo no APK, sem Termux (2.5)
 
 A partir da versão 2.0, o app Android (`android-login/`) também roda o
 PhotoHub inteiro sozinho, sem Termux/proot/Debian: portal de convidados,
@@ -13,7 +13,7 @@ são separados.
 
 Uso rápido:
 
-1. Instale o APK 2.4 no aparelho servidor (ex.: Moto G9 Play), abra o app e
+1. Instale o APK 2.5 no aparelho servidor (ex.: Moto G9 Play), abra o app e
    toque em **Entrar com Google (standalone)** para conectar a conta dedicada.
 2. Toque em **Ligar servidor** (notificação fixa "PhotoHub rodando"; o
    aparelho precisa ficar ligado, na tomada e com internet) e aceite a
@@ -74,6 +74,53 @@ Uso rápido:
    **Apagar do aparelho** para os confirmados (diálogo do sistema no
    Android 11+; antes disso, instrução manual). Só Android, app aberto
    durante o envio, rota não oficial como o resto.
+
+> **Novidades da 2.5:** botão **Editar** em cada link já criado (app e painel web) —
+> título, álbum, validade (dias a partir de hoje ou manter), cota e link
+> do álbum compartilhado, sem trocar o endereço do link e sem perder os
+> recebimentos; links encerrados também são editáveis (continuam
+> encerrados até reativar). Ao salvar o link do álbum, se for a **URL
+> longa** da página do álbum (`photos.google.com/album/AF1Qip…` ou
+> `/share/AF1Qip…`), o PhotoHub extrai a identificação do álbum e os
+> próximos envios caem **nesse álbum existente** — resolve o caso de
+> criar/compartilhar o álbum manualmente e o envio criar outro com o
+> mesmo nome. Link **curto** (`photos.app.goo.gl`) não identifica o
+> álbum: o app/painel avisa na hora e o fluxo certo é deixar o PhotoHub
+> criar o álbum no primeiro upload, compartilhar esse álbum no Google
+> Fotos e colar o link editando o link.
+>
+> Também: **link automático do álbum** — com o campo álbum preenchido,
+> assim que o álbum existe (primeiro upload ou URL longa colada) a
+> página da pessoa mostra "Ver suas fotos no Google Fotos" sem precisar
+> colar link manual (manual tem prioridade; álbum vazio = sem link).
+> O gotohp **não compartilha** o álbum sozinho: para a pessoa ver sem
+> login, o dono compartilha uma vez no Google Fotos, pelo botão
+> **Abrir/compartilhar álbum** de cada link (disponível após o primeiro
+> upload). Criar/editar com nome de álbum já usado avisa que é o
+> **mesmo** álbum; renomear o álbum na edição mantém o destino (o
+> título dentro do Google Fotos não muda sozinho).
+>
+> Melhorias aprovadas 1–5: **(1) religar o túnel** e **(2) notificações**
+> são do **app Android** (standalone) — no modo Termux não há notificação
+> nem religação automática do túnel. **(3) Duplicada sem subir bytes:**
+> antes de enviar, o portal calcula o SHA-256 do arquivo em fatias de
+> 4 MiB (implementação incremental em JS puro, funciona também no HTTP da
+> rede local, onde `crypto.subtle` não existe; o card mostra
+> "Verificando… %") e pergunta ao servidor (`POST /check`). Só marca
+> "✅ Já estava salvo — pode apagar" com prova real: job confirmado com o
+> mesmo hash+tamanho e `mediaKey` ou registro de duplicado remoto —
+> duplicado/cópia sozinho não é prova. Sem prova (ou se a verificação
+> falhar), o envio segue normal. A duplicada detectada não grava bytes
+> nem consome a cota do link (arquivos e bytes), e entra no resumo de
+> conclusão como confirmada. Hashear arquivo grande leva um tempo no
+> aparelho antes do envio começar. **(4) Histórico por link** no painel:
+> arquivos confirmados, dispositivos distintos (jobs não expirados),
+> bytes salvos (soma dos confirmados) e última atividade registrada.
+> **(5) Wake Lock no portal:** enquanto houver arquivo na fila ou
+> enviando, a página tenta manter a tela ligada e mostra o aviso de
+> manter a tela aberta — fechar ou bloquear pausa o envio, e ao reabrir
+> basta selecionar o mesmo arquivo para retomar. Nem todo navegador
+> permite Wake Lock (ex.: HTTP na rede local); nesse caso vale o aviso.
 
 Detalhes de implementação, compilação (`build-gotohp.sh`,
 `build-cloudflared.sh`, `build-zxing.sh`, `build-apk.sh`), roteiro de teste completo e
@@ -234,10 +281,10 @@ Opcionalmente instale e abra Termux:Boot da mesma origem do Termux. Execute `bas
 
 ## Operação e recuperação
 
-- Envio em partes sequenciais de 2 MiB. Até 4 GiB por arquivo e 3.000 recebimentos não expirados por convite. A cota do link conta também duplicatas e itens já processados. Reserva de 512 MiB livres para o sistema. Os limites não substituem monitoramento.
+- Envio em partes sequenciais de 2 MiB. Até 4 GiB por arquivo e 3.000 recebimentos por convite. A cota do link (arquivos e bytes) não conta expirados, duplicados nem cópias — duplicada detectada pelo `/check` não sobe bytes nem consome cota. Reserva de 512 MiB livres para o sistema. Os limites não substituem monitoramento.
 - Selecione o mesmo arquivo no mesmo navegador e origem para retomar. A página compara SHA-256 das partes anteriores. O navegador precisa de HTTPS ou localhost e armazenamento local. Partes incompletas expiram após 24 horas sem atividade. Convites vencidos exigem novo envio.
 - Formatos aceitos (até 4 GiB por arquivo): fotos AVIF, BMP, GIF, HEIC, HEIF, ICO, JPG/JPEG, PNG, TIF/TIFF, WebP, DNG e RAW (CR2, CR3, NEF, ARW, ORF, RAF, RW2, PEF, SR2); vídeos 3GP, 3G2, ASF, AVI, DIVX, M2T, M2TS, M4V, MKV, MMV, MOD, MOV, MP4, MPG/MPEG, MTS, TOD, WMV, TS e WebM. O servidor verifica extensão e assinatura inicial (magic bytes) onde há assinatura conhecida; formatos sem assinatura simples são aceitos pela extensão, recusando executável/script óbvio disfarçado. Não decodifica toda a mídia e não inclui antivírus. Use apenas com convidados conhecidos. SQLite e arquivos ficam em ~/.photohub, sem criptografia própria. Guarde backup protegido dessa pasta com o serviço parado.
-- Uma cópia idêntica é descartada depois de comparar o SHA-256 com um item já registrado. Se o original falhou, reenvie o primeiro item. Registros confirmados continuam participando da deduplicação mesmo se alguém apagar a foto na nuvem.
+- Antes de subir bytes, o portal hasheia o arquivo (SHA-256 em fatias) e o `/check` marca duplicada só com prova de confirmação no Google Fotos (ver "Novidades da 2.5" acima). Uma cópia idêntica que mesmo assim subir é descartada depois de comparar o SHA-256 com um item já registrado. Se o original falhou, reenvie o primeiro item. Registros confirmados continuam participando da deduplicação mesmo se alguém apagar a foto na nuvem.
 - O worker revalida o conteúdo e processa um item por vez. Falhas com código de saída diferente de zero têm até cinco tentativas totais com intervalos de 30, 60, 120 e 240 segundos. Timeout de uma hora, erros de execução e falhas de integridade exigem revisão. Reenvio manual reinicia o contador.
 - Código zero ou reinício durante envio levam a “revisar”. Confira a mídia na conta correta. Se faltar, use Reenviar. Se estiver acessível, use Confirmar backup para registrar e apagar a cópia local. A limpeza roda também na inicialização. Nunca confirme só pelo nome se houver fotos parecidas.
 - Se o CLI falhar ao iniciar, confira a arquitetura, a ajuda e o login em uma sessão Termux. Reinicie o servidor após corrigir. O painel evita expor a saída bruta do CLI por conter possíveis dados privados.

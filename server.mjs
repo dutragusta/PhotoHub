@@ -55,6 +55,78 @@ function saveAlbumKey(name,key){
  if(name&&typeof key==='string'&&key.startsWith('AF1Qip'))
  run('INSERT INTO albums(name,album_key,created) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET album_key=excluded.album_key',albumNorm(name),key,now())
 }
+// A URL longa da página do álbum traz a album key no caminho
+// (photos.google.com/album/AF1Qip... ou /share/AF1Qip...?key=...).
+// Com ela, dá para apontar os uploads para um álbum que já existe no
+// Google Fotos (ex.: criado/compartilhado manualmente) em vez de o gotohp
+// criar outro com o mesmo nome. Link curto (photos.app.goo.gl) não traz a
+// key e não é resolvido por rede: gera aviso, sem mapear nada.
+function extractAlbumKey(shareUrl){
+ if(!shareUrl)return null
+ let parsed
+ try{parsed=new URL(shareUrl)}catch{return null}
+ if(parsed.hostname!=='photos.google.com')return null
+ const m=parsed.pathname.match(/\/(?:album|share)\/(AF1Qip[A-Za-z0-9_-]+)/)
+ return m?m[1]:null
+}
+function shareWarning(album,shareUrl){
+ if(!album||!shareUrl||extractAlbumKey(shareUrl))return ''
+ let host=''
+ try{host=new URL(shareUrl).hostname}catch{}
+ const fluxo='Fluxo certo: deixe o PhotoHub criar o álbum no primeiro upload, compartilhe ESSE álbum no Google Fotos e cole o link aqui editando o link — ou cole a URL longa da página do álbum (photos.google.com/album/AF1Qip...), que identifica o álbum existente.'
+ return host==='photos.app.goo.gl'
+  ?'⚠️ Esse link curto do álbum não traz a identificação do álbum, então os uploads podem criar OUTRO álbum com o mesmo nome e o compartilhado ficar vazio. '+fluxo
+  :'⚠️ Não encontrei a identificação do álbum (AF1Qip...) nesse link, então os uploads podem criar OUTRO álbum com o mesmo nome. '+fluxo
+}
+// Ao salvar share_url com álbum nomeado: se a URL traz a key, grava o
+// mapeamento nome→key para os próximos uploads irem para esse álbum.
+// Retorna o aviso a mostrar ('' quando está tudo certo).
+function applyShareMapping(album,shareUrl){
+ const key=extractAlbumKey(shareUrl)
+ if(album&&key)saveAlbumKey(album,key)
+ return shareWarning(album,shareUrl)
+}
+// Link automático do álbum: com álbum preenchido e key conhecida (criada
+// pelo PhotoHub no primeiro upload ou mapeada via URL longa colada), a
+// página da pessoa mostra o álbum sem precisar colar share_url manual.
+// share_url manual tem prioridade; álbum vazio = nenhum link automático.
+// Verdade sobre compartilhamento: o gotohp não compartilha álbum (só cria
+// e adiciona itens); o link abre o álbum, mas para a pessoa ver sem login
+// o dono compartilha o álbum uma vez no Google Fotos.
+function albumUrlFor(album){
+ if(!album)return ''
+ const key=albumKeyFor(album)
+ return key?'https://photos.google.com/album/'+key:''
+}
+function effectiveShareUrl(link){
+ if(link.share_url)return link.share_url
+ return albumUrlFor(link.album)
+}
+// Aviso informativo (não bloqueia): nome de álbum já usado por outro link
+// ou já mapeado significa MESMO álbum de destino, reutilizado pela key.
+function duplicateAlbumNotice(album,excludeId=''){
+ if(!album)return ''
+ const norm=albumNorm(album)
+ const other=all('SELECT album FROM links WHERE id!=?',excludeId).some(l=>albumNorm(l.album)===norm)
+ if(!other&&!albumKeyFor(album))return ''
+ return 'ℹ️ O álbum "'+album+'" já existe no PhotoHub: os envios deste link vão para o MESMO álbum no Google Fotos (reutilizado, não cria outro).'
+}
+// Renomear o álbum na edição mantém o destino: copia a key do nome antigo
+// para o novo (o mapeamento antigo fica, para outros links que ainda usam
+// o nome antigo não quebrarem). Se o novo nome já tem key própria, ela
+// vence e os envios caem nesse álbum já existente. O título dentro do
+// Google Fotos NÃO muda sozinho (o gotohp não renomeia álbum).
+function renameAlbumNotice(oldAlbum,newAlbum){
+ if(!oldAlbum||!newAlbum||albumNorm(oldAlbum)===albumNorm(newAlbum))return ''
+ const oldKey=albumKeyFor(oldAlbum)
+ if(!oldKey)return ''
+ const newKey=albumKeyFor(newAlbum)
+ if(newKey&&newKey!==oldKey)
+  return 'ℹ️ Já existe um álbum "'+newAlbum+'" conhecido: os próximos envios vão para ESSE álbum, não para o antigo "'+oldAlbum+'".'
+ if(!newKey)saveAlbumKey(newAlbum,oldKey)
+ return 'ℹ️ Álbum renomeado para "'+newAlbum+'" mantendo o mesmo destino: os próximos envios caem no mesmo álbum do Google Fotos. O título lá dentro não muda sozinho — renomeie também no Google Fotos, se quiser.'
+}
+const joinNotices=(...parts)=>parts.filter(Boolean).join('\n\n')
 const job=id=>one('SELECT * FROM jobs WHERE id=?',id)
 const chunk=2**21, GiB=2**30
 const check=(ok,status=400,message='Dados inválidos')=>{if(!ok)throw Object.assign(Error(message),{status})}
@@ -122,8 +194,10 @@ function clean(){
  for(const j of all("SELECT id,state FROM jobs WHERE state IN ('confirmado','expirado','duplicado')")){
  if(j.state!=='duplicado'&&!fs.existsSync(file(j.id)))continue
  fs.rmSync(file(j.id),{force:true})
- if(j.state==='duplicado')run("UPDATE jobs SET note='limpo',state='cópia' WHERE id=?",j.id)
- else if(j.state==='expirado')run("UPDATE jobs SET note='limpo' WHERE id=?",j.id)
+ // Duplicado fica duplicado: note guarda o id do job-prova (inclusive o
+ // criado pelo /check, sem bytes). Reescrever para 'cópia'/'limpo'
+ // apagaria a prova. 'cópia' só existe em bancos antigos.
+ if(j.state==='expirado')run("UPDATE jobs SET note='limpo' WHERE id=?",j.id)
  }
 }
 run("UPDATE jobs SET state='revisar',note='Interrupção durante o envio' WHERE state='enviando'")
@@ -275,6 +349,25 @@ async function work(){
 }
 setInterval(()=>work().catch(console.error),1000)
 setInterval(clean,60000)
+// Histórico por link (dashboard): confirmados = state='confirmado';
+// devices = device_id distintos (não nulos/vazios) entre jobs do link que
+// não expiraram; savedBytes = soma de size dos confirmados; lastAt =
+// max(updated) de todos os jobs do link (última atividade de recebimento
+// registrada) ou null sem jobs. Duplicado não infla confirmados/bytes.
+function linkHistory(linkId){
+ const h=one(`SELECT
+ (SELECT count(*) FROM jobs WHERE link=? AND state='confirmado') confirmedFiles,
+ (SELECT count(DISTINCT device_id) FROM jobs WHERE link=? AND state!='expirado' AND device_id IS NOT NULL AND device_id!='') devices,
+ (SELECT coalesce(sum(size),0) FROM jobs WHERE link=? AND state='confirmado') savedBytes,
+ (SELECT max(updated) FROM jobs WHERE link=?) lastAt`,linkId,linkId,linkId,linkId)
+ return {confirmedFiles:h.confirmedFiles,devices:h.devices,savedBytes:h.savedBytes,lastAt:h.lastAt??null}
+}
+function registerDevice(b){
+ const deviceId=typeof b.deviceId==='string'&&/^[A-Za-z0-9_-]{8,80}$/.test(b.deviceId)?b.deviceId:null
+ const deviceName=deviceId&&typeof b.deviceName==='string'?b.deviceName.replace(/[\0-\x1f]/g,' ').trim().slice(0,80)||'Dispositivo desconhecido':'Dispositivo desconhecido'
+ if(deviceId)run("INSERT INTO devices(id,name,nickname,updated) VALUES(?,?,'',?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,updated=excluded.updated",deviceId,deviceName,now())
+ return [deviceId,deviceName]
+}
 const sessions=new Map(), failures=[]
 const front=Number(env.PORT||8787),admin=Number(env.ADMIN_PORT||8788)
 function serve(privatePort,port){
@@ -320,13 +413,35 @@ function serve(privatePort,port){
  }
  check(sessions.get(sid)>now(),401,'Entre novamente')
  if(u==='/logout'){sessions.delete(sid);return send({})}
+ let notice=''
  if(u==='/create'){
  // Evento vazio ganha título padrão; álbum vazio = sem álbum (biblioteca).
  const title=typeof b.title==='string'&&b.title.trim()?b.title.trim():'Envio de fotos'
  const album=typeof b.album==='string'?b.album.trim():''
  const shareUrl=validShareUrl(b.shareUrl)
  check(title.length<=80&&album.length<=80&&!/^auto$/i.test(album)&&Number.isInteger(b.days)&&b.days>0&&b.days<=365&&Number.isInteger(b.gb)&&b.gb>0&&b.gb<=100)
+ const dupNotice=duplicateAlbumNotice(album)
  run('INSERT INTO links(id,title,album,share_url,expires,cap) VALUES(?,?,?,?,?,?)',token(),title,album,shareUrl,now()+86400*b.days,b.gb*GiB)
+ notice=joinNotices(dupNotice,applyShareMapping(album,shareUrl))
+ }else if(u==='/edit'){
+ // Editar link já criado sem trocar o token: quem já tem o link continua
+ // usando. Jobs antigos ficam; álbum novo vale para uploads futuros.
+ // days vazio/null mantém a validade atual; preenchido conta de hoje.
+ // Link encerrado também pode ser editado, mas continua encerrado
+ // (reativar é ação separada) — salvo se só estava expirado e ganhou dias.
+ const existing=one('SELECT * FROM links WHERE id=?',b.id)
+ check(existing,404,'Link inexistente')
+ const title=typeof b.title==='string'&&b.title.trim()?b.title.trim():'Envio de fotos'
+ const album=typeof b.album==='string'?b.album.trim():''
+ const shareUrl=validShareUrl(b.shareUrl)
+ const keepDays=b.days===undefined||b.days===null||b.days===''
+ check(title.length<=80&&album.length<=80&&!/^auto$/i.test(album)&&(keepDays||(Number.isInteger(b.days)&&b.days>0&&b.days<=365))&&Number.isInteger(b.gb)&&b.gb>0&&b.gb<=100)
+ const dupNotice=albumNorm(album)===albumNorm(existing.album)?'':duplicateAlbumNotice(album,b.id)
+ // URL longa colada manda no destino: sem aviso/cópia de renomear.
+ const renameNotice=extractAlbumKey(shareUrl)?'':renameAlbumNotice(existing.album,album)
+ run('UPDATE links SET title=?,album=?,share_url=?,expires=?,cap=? WHERE id=?',
+  title,album,shareUrl,keepDays?existing.expires:now()+86400*b.days,b.gb*GiB,b.id)
+ notice=joinNotices(dupNotice,renameNotice,applyShareMapping(album,shareUrl))
  }else if(u==='/revoke')run('UPDATE links SET active=0 WHERE id=?',b.id)
  else if(u==='/reactivate'){
  const l=one('SELECT * FROM links WHERE id=?',b.id);check(l,404,'Link inexistente')
@@ -358,19 +473,34 @@ function serve(privatePort,port){
  }catch{}
  return send({ok:true,account})
  }else check(u==='/dashboard',404)
- return send({enabled,base:env.PH_URL||'http://127.0.0.1:'+front,links:all(`SELECT links.*,(SELECT count(*) FROM jobs WHERE jobs.link=links.id AND jobs.state!='expirado') files,(SELECT coalesce(sum(size),0) FROM jobs WHERE jobs.link=links.id AND jobs.state!='expirado') used FROM links ORDER BY rowid DESC`),jobs:all('SELECT id,name,size,off,state,tries,note,link,mediakey,device_id,device_name FROM jobs ORDER BY rowid DESC LIMIT 200 OFFSET ?',Math.max(0,Number(b.page)||0)*200),devices:all('SELECT * FROM devices'),counts:all('SELECT state,count(*) n FROM jobs GROUP BY state')})
+ return send({enabled,notice,base:env.PH_URL||'http://127.0.0.1:'+front,links:all(`SELECT links.*,'' AS album_url,(SELECT count(*) FROM jobs WHERE jobs.link=links.id AND jobs.state NOT IN ('expirado','duplicado','cópia')) files,(SELECT coalesce(sum(size),0) FROM jobs WHERE jobs.link=links.id AND jobs.state NOT IN ('expirado','duplicado','cópia')) used FROM links ORDER BY rowid DESC`).map(l=>({...l,album_url:albumUrlFor(l.album),history:linkHistory(l.id)})),jobs:all('SELECT id,name,size,off,state,tries,note,link,mediakey,device_id,device_name FROM jobs ORDER BY rowid DESC LIMIT 200 OFFSET ?',Math.max(0,Number(b.page)||0)*200),devices:all('SELECT * FROM devices'),counts:all('SELECT state,count(*) n FROM jobs GROUP BY state')})
  }
- if(u==='/info')return send({title:link.title,album:link.album||'',shareUrl:link.share_url||'',chunk})
- if(u==='/start'){
+ if(u==='/info')return send({title:link.title,album:link.album||'',shareUrl:effectiveShareUrl(link),chunk})
+ if(u==='/check'||u==='/start'){
  const ext=extOf(b.name)
  check(typeof b.name==='string'&&b.name.length<=240&&media.has(ext)&&Number.isSafeInteger(b.size)&&b.size>=12&&b.size<=4*GiB,400,'Formato ou tamanho inválido')
- const usage=one("SELECT count(*) n,coalesce(sum(size),0) total FROM jobs WHERE link=? AND state!='expirado'",link.id)
+ if(u==='/check'){
+ // Duplicada antes de subir bytes: só marca com prova real de que o
+ // conteúdo já está no Google Fotos — job confirmado com o mesmo
+ // digest+tamanho e (mediakey não vazio OU note de duplicado remoto).
+ // Duplicado/cópia sozinho não é prova. Sem prova, nenhum job é criado
+ // e o portal segue o fluxo normal. Com prova, registra job
+ // state='duplicado', off=size, digest=NULL (índice único), note=id do
+ // job-prova, sem bytes e sem consumir cota (duplicado/cópia/expirado
+ // ficam fora da contagem de arquivos e bytes do link).
+ check(typeof b.hash==='string'&&/^[0-9a-f]{64}$/.test(b.hash),400,'Hash inválido')
+ const proof=one("SELECT id FROM jobs WHERE digest=? AND size=? AND state='confirmado' AND ((mediakey IS NOT NULL AND mediakey!='') OR note='já estava no Google Fotos') ORDER BY rowid LIMIT 1",b.hash,b.size)
+ if(!proof)return send({duplicate:false})
+ const [deviceId,deviceName]=registerDevice(b)
+ const id=token()+'.'+ext
+ run("INSERT INTO jobs(id,link,name,size,off,state,updated,digest,note,device_id,device_name) VALUES(?,?,?,?,?,'duplicado',?,NULL,?,?,?)",id,link.id,b.name,b.size,b.size,now(),proof.id,deviceId,deviceName)
+ return send({duplicate:true,id,state:'duplicado',album:link.album||'',shareUrl:effectiveShareUrl(link)})
+ }
+ const usage=one("SELECT count(*) n,coalesce(sum(size),0) total FROM jobs WHERE link=? AND state NOT IN ('expirado','duplicado','cópia')",link.id)
  const stat=fs.statfsSync(root)
  const reserved=one("SELECT coalesce(sum(size-off),0) n FROM jobs WHERE state='recebendo'").n
  check(usage.n<3000&&usage.total+b.size<=link.cap&&stat.bavail*stat.bsize-reserved-b.size>512*2**20,507,'Limite do convite ou espaço insuficiente')
- const deviceId=typeof b.deviceId==='string'&&/^[A-Za-z0-9_-]{8,80}$/.test(b.deviceId)?b.deviceId:null
- const deviceName=deviceId&&typeof b.deviceName==='string'?b.deviceName.replace(/[\0-\x1f]/g,' ').trim().slice(0,80)||'Dispositivo desconhecido':'Dispositivo desconhecido'
- if(deviceId)run("INSERT INTO devices(id,name,nickname,updated) VALUES(?,?,'',?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,updated=excluded.updated",deviceId,deviceName,now())
+ const [deviceId,deviceName]=registerDevice(b)
  const id=token()+'.'+ext
  run('INSERT INTO jobs(id,link,name,size,updated,device_id,device_name) VALUES(?,?,?,?,?,?,?)',id,link.id,b.name,b.size,now(),deviceId,deviceName)
  return send({id,off:0})
@@ -397,7 +527,7 @@ function serve(privatePort,port){
  const fresh=job(j.id)
  if(fresh.off===fresh.size&&fresh.state==='recebendo')await finish(fresh)
  const current=job(j.id)
- return send({off:current.off,size:current.size,expired:current.state==='expirado',state:current.state,name:current.name,note:current.note,album:link.album||''})
+ return send({off:current.off,size:current.size,expired:current.state==='expirado',state:current.state,name:current.name,note:current.note,album:link.album||'',shareUrl:effectiveShareUrl(link)})
  }catch(e){if(!e.status&&!(e instanceof SyntaxError))console.error(e.code||e.name)
  send({error:e.status?e.message:'Falha ao processar solicitação'},e.status||(e instanceof SyntaxError?400:500))}
  })

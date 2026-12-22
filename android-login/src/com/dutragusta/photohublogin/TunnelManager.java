@@ -34,6 +34,16 @@ final class TunnelManager {
     /** Túnel estava no ar (com URL) e o processo morreu sem ser desligado. */
     private static volatile boolean dropped;
     private static volatile long startedAtMs;
+    // Auto-reconexão: túnel desejado ligado religa sozinho com backoff
+    // 5s/15s/30s/60s (teto), até 10 tentativas; desligar manual cancela.
+    private static final long[] BACKOFF_MS = {5000, 15000, 30000, 60000};
+    private static final int MAX_RETRIES = 10;
+    private static volatile boolean desired;
+    private static volatile int retryAttempt;
+    private static volatile long nextRetryAtMs;
+    private static volatile String reconnectNote = "";
+    private static Context appContext;
+    private static Thread retryThread;
 
     private TunnelManager() {
     }
@@ -59,6 +69,26 @@ final class TunnelManager {
         return starting;
     }
 
+    /** Esperando para religar sozinho após queda/falha. */
+    static boolean isReconnecting() {
+        return desired && !isRunning() && !starting && retryAttempt > 0
+                && retryAttempt <= MAX_RETRIES;
+    }
+
+    static int retryAttempt() {
+        return retryAttempt;
+    }
+
+    static long reconnectInSeconds() {
+        long left = nextRetryAtMs - System.currentTimeMillis();
+        return left > 0 ? (left + 999) / 1000 : 0;
+    }
+
+    /** Último evento de reconexão (queda, religado com URL nova...). */
+    static String reconnectNote() {
+        return reconnectNote;
+    }
+
     /** Caiu depois de estar ligado (diferente de nem ter subido). */
     static boolean hasDropped() {
         return dropped;
@@ -75,7 +105,19 @@ final class TunnelManager {
 
     /** Liga o túnel em segundo plano; a URL aparece em publicUrl(). */
     static synchronized String start(Context context) {
-        if (isRunning()) return null;
+        desired = true;
+        appContext = context.getApplicationContext();
+        retryAttempt = 0;
+        reconnectNote = "";
+        String error = startInternal(context);
+        if (error != null && !isRunning() && !starting) {
+            scheduleRetryLocked();
+        }
+        return error;
+    }
+
+    private static synchronized String startInternal(Context context) {
+        if (isRunning() || starting) return null;
         if (!PortalServer.isPortalRunning()) {
             return "O portal ainda não está aberto"
                     + (PortalServer.bindError().isEmpty() ? "."
@@ -142,6 +184,7 @@ final class TunnelManager {
                     + "trycloudflare.com). Última saída do cloudflared:"
                     + (detail.isEmpty() ? " (nenhuma)" : "\n" + detail);
             process = null;
+            scheduleRetryLocked();
         }
         running.destroy();
         try {
@@ -158,8 +201,17 @@ final class TunnelManager {
             while ((line = lines.readLine()) != null) {
                 Matcher matcher = URL_PATTERN.matcher(line);
                 if (matcher.find()) {
+                    boolean wasRetry = retryAttempt > 0;
                     publicUrl = matcher.group();
                     starting = false;
+                    retryAttempt = 0;
+                    nextRetryAtMs = 0;
+                    if (wasRetry) {
+                        reconnectNote = "Túnel religado automaticamente. "
+                                + "URL nova: " + publicUrl
+                                + " (links antigos com a URL anterior "
+                                + "param de abrir; copie/compartilhe de novo).";
+                    }
                 }
                 synchronized (tail) {
                     tail.append(line).append("\n");
@@ -200,10 +252,63 @@ final class TunnelManager {
                 }
             }
             if (!superseded) publicUrl = "";
+            if (!superseded && !intentionalStop && desired
+                    && (wasUp || !lastError.isEmpty())) {
+                scheduleRetryLocked();
+            }
         }
     }
 
+    /** Agenda religamento com backoff; chamador segura o lock da classe. */
+    private static void scheduleRetryLocked() {
+        if (!desired || intentionalStop || appContext == null) return;
+        if (retryAttempt >= MAX_RETRIES) {
+            reconnectNote = "";
+            lastError = "O túnel caiu e não religou após " + MAX_RETRIES
+                    + " tentativas automáticas. Confira a internet do "
+                    + "aparelho e religue o túnel manualmente.\n"
+                    + lastError;
+            desired = false;
+            return;
+        }
+        retryAttempt++;
+        long delay = BACKOFF_MS[Math.min(retryAttempt - 1,
+                BACKOFF_MS.length - 1)];
+        nextRetryAtMs = System.currentTimeMillis() + delay;
+        reconnectNote = "Túnel caiu. Religando sozinho em "
+                + (delay / 1000) + "s (tentativa " + retryAttempt
+                + " de " + MAX_RETRIES + ")…";
+        if (retryThread != null) retryThread.interrupt();
+        final int attempt = retryAttempt;
+        retryThread = new Thread(() -> {
+            try {
+                Thread.sleep(delay);
+            } catch (InterruptedException e) {
+                return;
+            }
+            synchronized (TunnelManager.class) {
+                if (!desired || intentionalStop || isRunning() || starting
+                        || retryAttempt != attempt) {
+                    return;
+                }
+                nextRetryAtMs = 0;
+                String error = startInternal(appContext);
+                if (error != null && !isRunning() && !starting) {
+                    lastError = error;
+                    scheduleRetryLocked();
+                }
+            }
+        }, "photohub-tunel-retry");
+        retryThread.setDaemon(true);
+        retryThread.start();
+    }
+
     static synchronized void stop() {
+        desired = false;
+        retryAttempt = 0;
+        nextRetryAtMs = 0;
+        reconnectNote = "";
+        if (retryThread != null) retryThread.interrupt();
         intentionalStop = true;
         starting = false;
         publicUrl = "";

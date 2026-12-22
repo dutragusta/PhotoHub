@@ -165,7 +165,7 @@ fase 2 (login standalone → foto de teste → conferir o álbum **PhotoHub
 Standalone** no Google Fotos). O token do teste anterior já foi consumido/
 expirou; é só entrar de novo.
 
-### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.2`, versionCode 7; melhorias na `2.1`, versionCode 8; correções na `2.2`, versionCode 9; miniaturas no portal na `2.3`, versionCode 10; pacote completo na `2.4`, versionCode 11)
+### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.2`, versionCode 7; melhorias na `2.1`, versionCode 8; correções na `2.2`, versionCode 9; miniaturas no portal na `2.3`, versionCode 10; pacote completo na `2.4`, versionCode 11; editar link, link automático do álbum e melhorias 1–5 na `2.5`, versionCode 12)
 
 Confirmado no Moto G9 Play com o `1.3-proto`: login standalone e foto de
 teste fecharam o ciclo — álbum **PhotoHub Standalone** criado, qualidade
@@ -228,7 +228,7 @@ dentro do app, sem Termux:
   a rede permitir saída TCP/853); o cgo conserta a resolução dos hosts
   seguintes via DNS do sistema.
 
-Compilar a 2.4:
+Compilar a 2.5:
 
 ```bash
 bash build-gotohp.sh       # libgotohp.so (cgo+NDK)
@@ -243,7 +243,7 @@ teste continuam funcionando como antes.
 
 Roteiro de teste no aparelho:
 
-1. Instale o APK 2.4 por cima do atual (mesma assinatura) e abra o app.
+1. Instale o APK 2.5 por cima do atual (mesma assinatura) e abra o app.
    A conta standalone já conectada continua valendo.
 2. Toque em **Ligar servidor** e aceite a permissão de notificações. Deve
    aparecer a notificação fixa "PhotoHub rodando".
@@ -375,3 +375,72 @@ Pacote 2.4 (versionCode 11):
   diálogo do sistema; fallback manual). Limites: só Android, manter o app
   aberto (sem serviço/WakeLock), seleção em memória da tela, rota não
   oficial. O visual do app não foi redesenhado nesta versão.
+
+Pacote 2.5 (versionCode 12):
+
+- **Editar link já criado** (app e painel web): título/evento, álbum,
+  validade (dias a partir de hoje ou vazio = manter), cota GiB e
+  `share_url`, com as mesmas validações da criação, **sem trocar o
+  token** e preservando os jobs recebidos; mudança de álbum vale para
+  uploads futuros. Links encerrados também têm **Editar**, mas continuam
+  encerrados até **Reativar** (se só estavam expirados e ganharem dias,
+  voltam a valer). No painel web é o endpoint autenticado `/edit`
+  reaproveitando o formulário; no app, diálogo direto no `HubDb`
+  (`updateLink`).
+- **Share_url longo aponta para o álbum existente**: ao criar/editar, se
+  a URL for `photos.google.com/album/AF1Qip…` ou `/share/AF1Qip…?key=…`
+  (também `/u/0/album/…`), a album key é extraída e gravada no
+  mapeamento nome→key da tabela `albums`; os próximos uploads usam
+  `--album <key>` e caem nesse álbum, em vez de o gotohp criar outro com
+  o mesmo nome (caso do álbum criado/compartilhado manualmente).
+- **Link curto avisa e não mapeia**: `photos.app.goo.gl` (ou URL sem
+  `AF1Qip…`/host diferente) com álbum nomeado gera aviso claro no
+  app/painel explicando o fluxo certo (deixar o PhotoHub criar o álbum
+  no primeiro upload, compartilhar esse álbum e colar o link editando o
+  link, ou colar a URL longa). O link curto **não** é resolvido por
+  rede — decisão deliberada: sem chamada externa, sem depender de
+  redirect; ele continua servindo para a pessoa ver o álbum ao concluir.
+- Texto de ajuda curto sob o campo do link do álbum (app e web).
+- Testes Node cobrem: edição preservando token/jobs/validade, validações,
+  extração de key nas variantes de URL, upload seguinte usando a key
+  extraída e link curto avisando sem mapear.
+- **Link automático do álbum**: com o campo álbum preenchido e a album
+  key conhecida (álbum criado pelo PhotoHub no primeiro upload ou
+  mapeado via URL longa colada), o portal mostra "Ver suas fotos no
+  Google Fotos" (`https://photos.google.com/album/<key>`) sem precisar
+  colar `share_url` — `/info` e `/status` expõem a URL efetiva, então o
+  botão aparece na conclusão assim que o álbum é criado, sem recarregar.
+  `share_url` manual tem prioridade; álbum vazio = nenhum link
+  automático. **Compartilhamento não é automático**: o gotohp v0.11.1
+  não tem função de compartilhar álbum (conferido no fonte: só cria
+  álbum e adiciona itens); o link abre o álbum, mas para a pessoa ver
+  sem login o dono compartilha o álbum **uma vez** no Google Fotos.
+- **Botão "Abrir/compartilhar álbum"** por link com álbum (app e painel
+  web): abre a URL do álbum para o dono compartilhar/copiar o link; sem
+  key ainda (antes do primeiro upload), explica que fica disponível
+  após o primeiro upload confirmado.
+- **Aviso de álbum com nome repetido**: criar/editar com nome já usado
+  por outro link ou já mapeado avisa que os envios vão para o **mesmo**
+  álbum (informativo, não bloqueia).
+- **Renomear álbum mantendo o destino**: na edição, trocar o nome copia
+  a key para o novo nome (mapeamento antigo preservado para outros
+  links); se o novo nome já tem key própria, ela vence. O título dentro
+  do Google Fotos não muda sozinho (gotohp não renomeia) — o aviso diz
+  isso. URL longa colada na mesma edição manda no destino e dispensa a
+  cópia de renomear.
+- Testes Node: 27/27 (link automático só com álbum+key, prioridade do
+  manual, álbum vazio sem link, nome repetido, renomear sem quebrar
+  outro link). Java conferido com `javac` (sem gerar APK).
+- **Melhorias 1–5 (2.5)**: (1) **túnel religa sozinho** — queda ou falha
+  ao subir com o túnel desejado ligado religa com backoff
+  5s/15s/30s/60s, até 10 tentativas, mostrando contagem, tentativa e a
+  URL nova (links com a URL antiga param de abrir); desligar manual
+  cancela e não religa. (2) **Notificações Android**: envio começou
+  (1x por link+aparelho a cada 10 min), tudo salvo e problema
+  (agrupadas por link, ID estável, toque abre o app); sem permissão de
+  notificação, silêncio. Modo Termux não notifica nem religa túnel.
+  (3) **Duplicada sem bytes** também no portal do APK (`POST /check`,
+  prova real exigida, sem consumir cota) e **Wake Lock** na página
+  durante o envio (fechar/bloquear pausa; reabrir e selecionar o mesmo
+  arquivo retoma). (4) **Histórico por link** no painel nativo e web.
+  Testes Node 33/33; túnel/notificações/Wake Lock só validam no aparelho.
