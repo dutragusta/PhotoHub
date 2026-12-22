@@ -66,10 +66,13 @@ run("UPDATE jobs SET state='revisar',note='Interrupção durante o envio' WHERE 
 for(const j of all("SELECT * FROM jobs WHERE state='recebendo' AND off=size"))await finish(j)
 clean()
 const cli=env.PH_CLI||'gotohp-cli', execute=promisify(execFile)
+// cli.sh pode perder o bit executável (ex.: push via API do GitHub): roda via bash.
+const cliParts=cli.endsWith('.sh')?['bash',cli]:[cli]
+const cliArgs=args=>[...cliParts.slice(1),...args]
 // execFile não entrega stdin de forma confiável; para `creds add -` usamos spawn.
 function cliRun(args,input='',timeout=120000){
  return new Promise((resolve,reject)=>{
- const child=spawn(cli,args,{stdio:['pipe','pipe','pipe']})
+ const child=spawn(cliParts[0],cliArgs(args),{stdio:['pipe','pipe','pipe']})
  let out='',err=''
  const timer=setTimeout(()=>{child.kill('SIGTERM');reject(Error('timeout'))},timeout)
  child.stdout.on('data',d=>{out+=d;if(out.length>1048576)child.kill('SIGTERM')})
@@ -81,7 +84,7 @@ function cliRun(args,input='',timeout=120000){
 }
 let enabled=false,working=false
 if(env.PH_BACKUP==='1'){
- try{const r=await execute(cli,['upload','--help'])
+ try{const r=await execute(cliParts[0],cliArgs(['upload','--help']))
  if(!/threads/.test(r.stdout+r.stderr))throw Error()
  enabled=true
  }catch{console.error('CLI incompatível ou ausente. Fila pausada.')}
@@ -94,7 +97,7 @@ async function work(){
  run("UPDATE jobs SET state='enviando',tries=tries+1 WHERE id=?",j.id)
  try{
  if(await hash(j.id)!==j.digest)throw Error('integridade')
- await execute(cli,['upload',file(j.id),'--threads','1'],{timeout:3600000,maxBuffer:16*1024*1024})
+ await execute(cliParts[0],cliArgs(['upload',file(j.id),'--threads','1']),{timeout:3600000,maxBuffer:16*1024*1024})
  run("UPDATE jobs SET state='revisar',note='CLI retornou 0. Confira no Google Fotos.' WHERE id=?",j.id)
  }catch(e){
  const again=j.tries<4&&Number.isInteger(e.code)
@@ -163,7 +166,7 @@ function serve(privatePort,port){
  check(typeof b.token==='string'&&b.token.length>=20&&b.token.length<=4096&&!/\s/.test(b.token),400,'Token inválido')
  try{
  await cliRun(['creds','add','-'],b.token+'\n')
- }catch{check(false,502,'O gotohp recusou o login. Confira se o build-cli.sh já rodou e tente entrar de novo.')}
+ }catch(e){console.error('google-login falhou:',e.code||e.message);check(false,502,'O gotohp recusou o login. Confira se o build-cli.sh já rodou e tente entrar de novo.')}
  let account=''
  try{
  const out=await cliRun(['creds','list'],'',60000)
