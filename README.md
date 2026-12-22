@@ -1,0 +1,118 @@
+# PhotoHub · Moto G9 Play
+
+Portal de recebimento privado por convite. O Node.js roda no Termux e usa SQLite integrado. O adaptador chama o gotohp-cli em Debian ARM64 via PRoot, que executa programas Linux no Android sem root. O pacote contém o código do PhotoHub. O CLI é um projeto independente baixado e compilado no aparelho.
+
+## Primeiro teste sem Google
+
+Com o ZIP em Downloads, abra o Termux atualizado. Conceda a permissão de arquivos na primeira etapa. Trabalhe na pasta pessoal do Termux para manter permissões e execução de scripts.
+
+```bash
+pkg update
+pkg install unzip
+termux-setup-storage
+cd ~
+unzip ~/storage/downloads/PhotoHub.zip
+cd ~/PhotoHub
+bash install.sh
+bash start.sh
+```
+
+A instalação cria a senha local e testa o servidor com dados temporários. Requer Node 22.13 ou superior com node:sqlite, preferencialmente 24. Se o pacote LTS não tiver SQLite, confira a versão disponível no pacote nodejs do Termux. A instalação para se a biblioteca estiver ausente.
+
+1. Abra http://127.0.0.1:8788 no próprio Moto G9. Use exatamente esse endereço. Entre e crie um convite.
+2. Copie o link e abra em outra aba do mesmo celular. Selecione uma foto descartável. Confira o estado “fila” no painel. A configuração inicial PH_BACKUP=0 preserva os arquivos no aparelho.
+3. Use Ctrl+C para encerrar o servidor. Para trocar a senha execute `bash senha.sh` e reinicie. As sessões duram oito horas ou até o reinício.
+
+## Ativar o Google Fotos
+
+Verifique se `dpkg --print-architecture` mostra aarch64. O script exige ambiente Termux de 64 bits. Um chip ARM64 por si só não verifica a arquitetura do Android instalado. Reserve espaço para Debian, dependências Go e mídia. O script usa a instalação Debian chamada debian, se existir, instala pacotes nela e substitui /usr/local/bin/gotohp-cli apenas depois do teste de ajuda.
+
+```bash
+cd ~/PhotoHub
+bash build-cli.sh
+./cli.sh upload --help
+./cli.sh creds --help
+```
+
+A receita experimental fixa a tag v0.11.1, verifica o marcador de compilação cli, tenta uma compilação Go para Linux ARM64 sem CGO e limita paralelismo. Verifique as mensagens do compilador se dependências, versão de Go ou requisitos do projeto mudarem. Não use binários amd64 diretamente no ARM64. Se houver falha, mantenha o backup desativado.
+
+Configure a conta localmente conforme a documentação do gotohp. Use uma conta dedicada. Quando tiver a credencial aceita pelo CLI, leia sem gravar o valor no histórico.
+
+```bash
+read -rsp 'Credencial do gotohp: ' cred; echo
+printf '%s\n' "$cred" | ./cli.sh creds add -
+unset cred
+./cli.sh creds set seu-email@example.com
+```
+
+Use o endereço da conta cadastrada. As credenciais ficam na configuração do CLI no Debian. Não compartilhe tokens, logs ou backups dessa pasta. O PhotoHub usa a conta selecionada. Não alterne contas na mesma base porque a deduplicação é global.
+
+Teste primeiro com uma imagem descartável própria. Troque o caminho pelo de uma imagem real.
+
+```bash
+cp ~/storage/downloads/teste.jpg ~/.photohub/teste.jpg
+./cli.sh upload "$HOME/.photohub/teste.jpg" --threads 1
+echo $?
+```
+
+Confira se a imagem abre no Google Fotos na conta certa. A cópia teste.jpg é manual e fica fora da fila. O adaptador mantém os padrões de qualidade e cota do CLI, sem impor opções adicionais. A integração é não oficial. O PhotoHub não mede a cota, não comprova armazenamento ilimitado e não garante fidelidade do arquivo remoto. Verifique o consumo antes e depois, considerando eventual atraso na atualização. Preserve outra cópia dos originais.
+
+Após verificar o CLI, habilite o processamento de toda a fila.
+
+```bash
+sed -i 's/^PH_BACKUP=.*/PH_BACKUP=1/' ~/.photohub/config
+bash start.sh
+```
+
+O painel informa se a ajuda do CLI respondeu. Isso não prova autenticação. Cada item é enviado separadamente pelo nome interno aleatório com a extensão original. O nome original permanece no painel. Eventos agrupam os links localmente e não criam álbuns remotos. Live Photos não são emparelhadas.
+
+## Compartilhar fora de casa
+
+Em outra sessão do Termux execute `cd ~/PhotoHub && bash tunnel.sh quick`. Copie a origem HTTPS fornecida pelo Cloudflare, sem barra final. Edite PH_URL em ~/.photohub/config com essa origem e reinicie apenas o servidor. Copie o convite novamente no painel. O endereço do túnel rápido muda quando o túnel reinicia. Use apenas para testes.
+
+Para uso contínuo crie um túnel gerenciado no painel Cloudflare e configure o hostname público com serviço HTTP em http://127.0.0.1:8787. Nunca direcione para 8788. Use um domínio configurado na Cloudflare e um cloudflared com suporte a --token-file.
+
+```bash
+cd ~/PhotoHub
+bash tunnel.sh config
+bash tunnel.sh run
+```
+
+Ajuste PH_URL para a origem HTTPS definitiva e reinicie o servidor. O arquivo config é interpretado pelo Bash. Mantenha privado e edite só com dados confiáveis. Use limites de requisição no Cloudflare antes de distribuir convites amplamente. O token depois de # permite enviar sem login. Compartilhe com pessoas de confiança. Revogar impede novos envios, sem cancelar backups já recebidos. Não há listagem pública. A página exibe o destino das fotos. Obtenha consentimento antes de receber arquivos pessoais.
+
+Opcionalmente instale e abra Termux:Boot da mesma origem do Termux. Execute `bash boot.sh` para criar ~/.termux/boot/photohub. Após reiniciar, ele solicita wake lock, inicia o servidor e, se existir token, o túnel fixo. Evite iniciar cópias em paralelo. Para desativar remova o script de inicialização criado. Acompanhe server.log e tunnel.log em ~/.photohub e faça rotação manual. Teste economia de bateria, temperatura, reinício, Wi-Fi e funcionamento com tela apagada. O Android pode encerrar processos.
+
+## Operação e recuperação
+
+- Envio em partes sequenciais de 2 MiB. Até 4 GiB por arquivo e 3.000 recebimentos não expirados por convite. A cota do link conta também duplicatas e itens já processados. Reserva de 512 MiB livres para o sistema. Os limites não substituem monitoramento.
+- Selecione o mesmo arquivo no mesmo navegador e origem para retomar. A página compara SHA-256 das partes anteriores. O navegador precisa de HTTPS ou localhost e armazenamento local. Partes incompletas expiram após 24 horas sem atividade. Convites vencidos exigem novo envio.
+- O servidor verifica extensão e assinatura inicial. Não decodifica toda a mídia e não inclui antivírus. Use apenas com convidados conhecidos. SQLite e arquivos ficam em ~/.photohub, sem criptografia própria. Guarde backup protegido dessa pasta com o serviço parado.
+- Uma cópia idêntica é descartada depois de comparar o SHA-256 com um item já registrado. Se o original falhou, reenvie o primeiro item. Registros confirmados continuam participando da deduplicação mesmo se alguém apagar a foto na nuvem.
+- O worker revalida o conteúdo e processa um item por vez. Falhas com código de saída diferente de zero têm até cinco tentativas totais com intervalos de 30, 60, 120 e 240 segundos. Timeout de uma hora, erros de execução e falhas de integridade exigem revisão. Reenvio manual reinicia o contador.
+- Código zero ou reinício durante envio levam a “revisar”. Confira a mídia na conta correta. Se faltar, use Reenviar. Se estiver acessível, use Confirmar backup para registrar e apagar a cópia local. A limpeza roda também na inicialização. Nunca confirme só pelo nome se houver fotos parecidas.
+- Se o CLI falhar ao iniciar, confira a arquitetura, a ajuda e o login em uma sessão Termux. Reinicie o servidor após corrigir. O painel evita expor a saída bruta do CLI por conter possíveis dados privados.
+
+## Validação reproduzível
+
+```bash
+node --test test.mjs ui.test.mjs
+for s in *.sh; do bash -n "$s" || exit 1; done
+```
+
+Consulte TESTES.txt para os resultados locais. O teste HTTP usa um processo CLI simulado que falha na primeira chamada. O teste do cliente usa DOM e rede simulados. Para executar o teste de navegador em um computador com Node e Python, use um ambiente virtual com Playwright.
+
+```bash
+python -m pip install playwright
+python -m playwright install chromium
+python browser_test.py
+```
+
+Pendente de validação real em Chromium, Safari/iOS, Android/Termux, compilação ARM64, credenciais, cota, formatos HEIC/MOV, túnel externo e reinício via Termux:Boot. Antes de usar com um evento, teste um vídeo maior que 2 MiB, interrompa a rede, retome e confira no Google Fotos antes de limpar. Teste revogação usando outro aparelho em 4G.
+
+## Referências consultadas
+
+- https://github.com/xob0t/gotohp e https://github.com/xob0t/gotohp/releases
+- https://github.com/xob0t/gotohp/blob/main/main_cli.go
+- https://github.com/termux/proot-distro
+- https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/
+- https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/cloudflared-parameters/run-parameters/
