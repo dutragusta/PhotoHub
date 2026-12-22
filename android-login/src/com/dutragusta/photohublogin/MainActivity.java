@@ -1,10 +1,13 @@
 package com.dutragusta.photohublogin;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.ContentValues;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.graphics.Color;
@@ -40,8 +43,14 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.NetworkInterface;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Collections;
+import java.util.Date;
+import java.util.Locale;
 
 /**
  * App companheiro do PhotoHub: abre a tela oficial de login do Google
@@ -77,6 +86,25 @@ public class MainActivity extends Activity {
     private Button standaloneLoginButton;
     private Button standaloneUploadButton;
     private WebView webView;
+
+    // Painel nativo do servidor standalone
+    private TextView serverStatusView;
+    private TextView accountView;
+    private Button serverToggleButton;
+    private Button tunnelToggleButton;
+    private EditText linkTitleField;
+    private EditText linkAlbumField;
+    private EditText linkDaysField;
+    private EditText linkGbField;
+    private LinearLayout linksLayout;
+    private LinearLayout jobsLayout;
+    private final Runnable panelRefresh = new Runnable() {
+        @Override
+        public void run() {
+            refreshPanel();
+            handler.postDelayed(this, 5000);
+        }
+    };
 
     private String sessionKey;
     private String pendingToken;
@@ -191,6 +219,8 @@ public class MainActivity extends Activity {
         standaloneUploadButton.setOnClickListener(v -> pickTestFile());
         column.addView(standaloneUploadButton);
 
+        buildServerPanel(column);
+
         statusView = text("", 15, false);
         column.addView(statusView);
 
@@ -248,6 +278,295 @@ public class MainActivity extends Activity {
         setContentView(homeLayout);
         loginButton.setEnabled(true);
         if (status != null) statusView.setText(status);
+    }
+
+    // ---------- painel nativo do servidor standalone ----------
+
+    private EditText field(LinearLayout parent, String hint, String value,
+                           boolean numeric) {
+        EditText edit = new EditText(this);
+        edit.setHint(hint);
+        edit.setText(value);
+        edit.setSingleLine(true);
+        if (numeric) edit.setInputType(InputType.TYPE_CLASS_NUMBER);
+        parent.addView(edit);
+        return edit;
+    }
+
+    private void buildServerPanel(LinearLayout column) {
+        column.addView(text("Servidor PhotoHub (sem Termux)", 18, true));
+        column.addView(text(
+                "Este aparelho vira o servidor: portal de convidados na porta "
+                        + PortalServer.PORT + ", fila de envio e álbuns no Google "
+                        + "Fotos. Gere um link, mande para a pessoa e ela sobe as "
+                        + "fotos pelo navegador. O aparelho precisa ficar ligado, "
+                        + "na tomada e com internet.",
+                15, false));
+        accountView = text("", 15, false);
+        column.addView(accountView);
+        serverStatusView = text("", 15, false);
+        column.addView(serverStatusView);
+
+        serverToggleButton = new Button(this);
+        serverToggleButton.setOnClickListener(v -> toggleServer());
+        column.addView(serverToggleButton);
+
+        tunnelToggleButton = new Button(this);
+        tunnelToggleButton.setOnClickListener(v -> toggleTunnel());
+        column.addView(tunnelToggleButton);
+
+        column.addView(text("Novo link de envio", 16, true));
+        linkTitleField = field(column, "Nome do evento (ex.: Natal em família)", "", false);
+        linkAlbumField = field(column, "Álbum no Google Fotos (vazio = nome do evento)", "", false);
+        linkDaysField = field(column, "Validade em dias", "7", true);
+        linkGbField = field(column, "Limite em GiB", "5", true);
+        Button createButton = new Button(this);
+        createButton.setText("Criar link");
+        createButton.setOnClickListener(v -> createLink());
+        column.addView(createButton);
+
+        column.addView(text("Links de envio", 16, true));
+        linksLayout = new LinearLayout(this);
+        linksLayout.setOrientation(LinearLayout.VERTICAL);
+        column.addView(linksLayout);
+
+        column.addView(text("Recebimentos recentes", 16, true));
+        jobsLayout = new LinearLayout(this);
+        jobsLayout.setOrientation(LinearLayout.VERTICAL);
+        column.addView(jobsLayout);
+
+        Button refreshButton = new Button(this);
+        refreshButton.setText("Atualizar painel");
+        refreshButton.setOnClickListener(v -> refreshPanel());
+        column.addView(refreshButton);
+    }
+
+    private void toggleServer() {
+        if (HubService.preferenceOn(this)) {
+            HubService.stop(this);
+            statusView.setText("Servidor desligado. Os links param de abrir "
+                    + "até ligar de novo.");
+        } else {
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(
+                    Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(
+                        new String[]{Manifest.permission.POST_NOTIFICATIONS}, 7);
+            }
+            HubService.start(this);
+            statusView.setText("Servidor ligando… portal na porta "
+                    + PortalServer.PORT + ".");
+        }
+        handler.postDelayed(this::refreshPanel, 800);
+    }
+
+    private void toggleTunnel() {
+        if (TunnelManager.isRunning() || TunnelManager.isStarting()) {
+            TunnelManager.stop();
+            statusView.setText("Túnel público desligado. Links só funcionam "
+                    + "na rede local.");
+        } else {
+            if (!HubService.preferenceOn(this)) HubService.start(this);
+            String error = TunnelManager.start(this);
+            statusView.setText(error != null ? error
+                    : "Ligando túnel público… a URL aparece aqui em alguns segundos.");
+        }
+        handler.postDelayed(this::refreshPanel, 1500);
+    }
+
+    private void createLink() {
+        String title = linkTitleField.getText().toString().trim();
+        String album = linkAlbumField.getText().toString().trim();
+        if (album.isEmpty()) album = title;
+        int days;
+        int gb;
+        try {
+            days = Integer.parseInt(linkDaysField.getText().toString().trim());
+            gb = Integer.parseInt(linkGbField.getText().toString().trim());
+        } catch (NumberFormatException e) {
+            statusView.setText("Dias e GiB precisam ser números.");
+            return;
+        }
+        if (title.isEmpty() || title.length() > 80 || album.length() > 80
+                || album.equalsIgnoreCase("AUTO") || days < 1 || days > 365
+                || gb < 1 || gb > 100) {
+            statusView.setText("Confira o link: nome até 80 caracteres, álbum "
+                    + "diferente de AUTO, 1–365 dias e 1–100 GiB.");
+            return;
+        }
+        HubDb.Link link = HubDb.get(this).createLink(title, album, days, gb);
+        linkTitleField.setText("");
+        linkAlbumField.setText("");
+        String url = linkUrl(link);
+        copyText(url);
+        statusView.setText("Link criado e copiado:\n" + url
+                + (TunnelManager.publicUrl().isEmpty()
+                        ? "\n\nSem túnel, ele só abre na mesma rede Wi-Fi. "
+                                + "Ligue o túnel público para mandar para "
+                                + "qualquer pessoa." : ""));
+        refreshPanel();
+    }
+
+    private String baseUrl() {
+        String tunnel = TunnelManager.publicUrl();
+        if (!tunnel.isEmpty()) return tunnel;
+        String ip = localIp();
+        return "http://" + (ip.isEmpty() ? "127.0.0.1" : ip) + ":" + PortalServer.PORT;
+    }
+
+    private String linkUrl(HubDb.Link link) {
+        return baseUrl() + "/#" + link.id;
+    }
+
+    private String localIp() {
+        try {
+            for (NetworkInterface iface :
+                    Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!iface.isUp() || iface.isLoopback()) continue;
+                for (java.net.InetAddress address :
+                        Collections.list(iface.getInetAddresses())) {
+                    if (address instanceof Inet4Address && !address.isLoopbackAddress()) {
+                        return address.getHostAddress();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    private void copyText(String value) {
+        ClipboardManager clipboard =
+                (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        clipboard.setPrimaryClip(ClipData.newPlainText("PhotoHub", value));
+    }
+
+    private void refreshPanel() {
+        if (serverStatusView == null) return;
+        boolean on = HubService.preferenceOn(this);
+        serverToggleButton.setText(on ? "Desligar servidor" : "Ligar servidor");
+        boolean tunnelOn = TunnelManager.isRunning() || TunnelManager.isStarting();
+        tunnelToggleButton.setText(tunnelOn
+                ? "Desligar túnel público" : "Ligar túnel público");
+        StringBuilder status = new StringBuilder();
+        status.append(on ? "Servidor ligado · portal em " + baseUrl()
+                : "Servidor desligado.");
+        if (TunnelManager.isStarting()) status.append("\nTúnel ligando…");
+        else if (!TunnelManager.publicUrl().isEmpty()) {
+            status.append("\nTúnel público: ").append(TunnelManager.publicUrl());
+        } else if (!TunnelManager.lastError().isEmpty()) {
+            status.append("\n").append(TunnelManager.lastError());
+        }
+        serverStatusView.setText(status.toString());
+
+        new Thread(() -> {
+            String account = HubEngine.get(this).activeAccount();
+            handler.post(() -> accountView.setText(account.isEmpty()
+                    ? "⚠️ Nenhuma conta Google conectada no standalone: toque em "
+                            + "\"Entrar com Google (standalone)\" antes de receber fotos."
+                    : "Conta conectada: " + account));
+        }).start();
+
+        HubDb db = HubDb.get(this);
+        linksLayout.removeAllViews();
+        SimpleDateFormat format = new SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.US);
+        for (HubDb.Link link : db.listLinks()) {
+            boolean active = link.active == 1 && link.expires > HubDb.now();
+            linksLayout.addView(text(link.title + " · álbum: " + link.album + "\n"
+                    + (active ? link.cap / HubEngine.GIB + " GiB · até "
+                            + format.format(new Date(link.expires * 1000))
+                            : "Encerrado"), 15, false));
+            if (active) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                Button copy = new Button(this);
+                copy.setText("Copiar link");
+                copy.setOnClickListener(v -> {
+                    copyText(linkUrl(link));
+                    statusView.setText("Link copiado:\n" + linkUrl(link));
+                });
+                row.addView(copy);
+                Button share = new Button(this);
+                share.setText("Compartilhar");
+                share.setOnClickListener(v -> {
+                    Intent intent = new Intent(Intent.ACTION_SEND);
+                    intent.setType("text/plain");
+                    intent.putExtra(Intent.EXTRA_TEXT,
+                            "Envie suas fotos para \"" + link.title + "\": "
+                                    + linkUrl(link));
+                    startActivity(Intent.createChooser(intent, "Compartilhar link"));
+                });
+                row.addView(share);
+                Button revoke = new Button(this);
+                revoke.setText("Revogar");
+                revoke.setOnClickListener(v -> {
+                    db.revokeLink(link.id);
+                    refreshPanel();
+                });
+                row.addView(revoke);
+                linksLayout.addView(row);
+            }
+        }
+        if (linksLayout.getChildCount() == 0) {
+            linksLayout.addView(text("Nenhum link criado ainda.", 15, false));
+        }
+
+        jobsLayout.removeAllViews();
+        for (HubDb.Job job : db.listJobs(50)) {
+            HubDb.Link link = db.getLink(job.link);
+            String note = "limpo".equals(job.note) ? "" : job.note;
+            jobsLayout.addView(text(job.name + "\n"
+                    + (link != null ? link.title + " · " : "")
+                    + String.format(Locale.US, "%.2f MiB", job.size / 1048576.0)
+                    + " · " + job.state + " · tentativas " + job.tries
+                    + (note.isEmpty() ? "" : " · " + note), 15, false));
+            if ("revisar".equals(job.state) || "falha".equals(job.state)) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                if ("revisar".equals(job.state)) {
+                    Button confirm = new Button(this);
+                    confirm.setText("Confirmar backup");
+                    confirm.setOnClickListener(v -> {
+                        ContentValues values = new ContentValues();
+                        values.put("state", "confirmado");
+                        values.put("note", "");
+                        db.updateJob(job.id, values);
+                        HubEngine.get(this).clean();
+                        refreshPanel();
+                    });
+                    row.addView(confirm);
+                }
+                Button retry = new Button(this);
+                retry.setText("Reenviar");
+                retry.setOnClickListener(v -> {
+                    ContentValues values = new ContentValues();
+                    values.put("state", "fila");
+                    values.put("tries", 0);
+                    values.put("due", 0);
+                    values.put("note", "");
+                    db.updateJob(job.id, values);
+                    refreshPanel();
+                });
+                row.addView(retry);
+                jobsLayout.addView(row);
+            }
+        }
+        if (jobsLayout.getChildCount() == 0) {
+            jobsLayout.addView(text("Nenhum recebimento ainda.", 15, false));
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        handler.removeCallbacks(panelRefresh);
+        handler.post(panelRefresh);
+    }
+
+    @Override
+    protected void onPause() {
+        handler.removeCallbacks(panelRefresh);
+        super.onPause();
     }
 
     // ---------- fluxo ----------

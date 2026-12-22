@@ -8,8 +8,12 @@
 # Sem KEYSTORE, gera uma chave de debug descartável (não serve para atualizar
 # um app já instalado com outra assinatura).
 # GOTOHHP_BIN=/caminho/gotohp-cli (opcional): copia o binário Android arm64
-# para jniLibs/arm64-v8a/libgotohp.so e o empacota no APK (protótipo standalone).
-# Sem ele, um libgotohp.so já presente em jniLibs/ também é empacotado.
+# para jniLibs/arm64-v8a/libgotohp.so e o empacota no APK (standalone).
+# CLOUDFLARED_BIN idem para libcloudflared.so (túnel público).
+# Sem eles, binários já presentes em jniLibs/ também são empacotados
+# (gere com build-gotohp.sh e build-cloudflared.sh).
+# Os assets do portal (index.html/app.js/style.css da raiz do repo, com
+# MODE_HERE=portal) são copiados para assets/portal/ neste build.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -23,13 +27,24 @@ if [[ -n "${GOTOHHP_BIN:-}" ]]; then
   cp "$GOTOHHP_BIN" jniLibs/arm64-v8a/libgotohp.so
   chmod +x jniLibs/arm64-v8a/libgotohp.so
 fi
+if [[ -n "${CLOUDFLARED_BIN:-}" ]]; then
+  mkdir -p jniLibs/arm64-v8a
+  cp "$CLOUDFLARED_BIN" jniLibs/arm64-v8a/libcloudflared.so
+  chmod +x jniLibs/arm64-v8a/libcloudflared.so
+fi
 OUT=build
 rm -rf "$OUT"
-mkdir -p "$OUT/classes" "$OUT/dex"
+mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/assets/portal"
+
+# Assets do portal de convidados, a partir da raiz do repositório.
+sed 's/MODE_HERE/portal/' ../index.html > "$OUT/assets/portal/index.html"
+cp ../app.js "$OUT/assets/portal/app.js"
+cp ../style.css "$OUT/assets/portal/style.css"
 
 "$BT/aapt2" compile --dir res -o "$OUT/res.zip"
 "$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$ANDROID_JAR" \
   --manifest AndroidManifest.xml "$OUT/res.zip" \
+  -A "$OUT/assets" \
   --min-sdk-version 26 --target-sdk-version 34
 
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -source 8 -target 8 -classpath "$ANDROID_JAR" \
@@ -37,14 +52,18 @@ mkdir -p "$OUT/classes" "$OUT/dex"
 "$BT/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" \
   $(find "$OUT/classes" -name '*.class')
 (cd "$OUT/dex" && zip -q ../unsigned.apk classes.dex)
-# Biblioteca nativa (gotohp embutido) sem compressão, para o Android extrair
-# para nativeLibraryDir e o app conseguir executá-la.
-if [[ -f jniLibs/arm64-v8a/libgotohp.so ]]; then
-  mkdir -p "$OUT/lib/arm64-v8a"
-  cp jniLibs/arm64-v8a/libgotohp.so "$OUT/lib/arm64-v8a/libgotohp.so"
-  (cd "$OUT" && zip -q -0 ../"$OUT/unsigned.apk" lib/arm64-v8a/libgotohp.so)
-  echo "gotohp embutido: $(du -h jniLibs/arm64-v8a/libgotohp.so | cut -f1)"
-fi
+# Bibliotecas nativas (gotohp e cloudflared embutidos) sem compressão, para
+# o Android extrair para nativeLibraryDir e o app conseguir executá-las.
+for lib in libgotohp.so libcloudflared.so; do
+  if [[ -f "jniLibs/arm64-v8a/$lib" ]]; then
+    mkdir -p "$OUT/lib/arm64-v8a"
+    cp "jniLibs/arm64-v8a/$lib" "$OUT/lib/arm64-v8a/$lib"
+    (cd "$OUT" && zip -q -0 ../"$OUT/unsigned.apk" "lib/arm64-v8a/$lib")
+    echo "$lib embutido: $(du -h "jniLibs/arm64-v8a/$lib" | cut -f1)"
+  else
+    echo "AVISO: $lib ausente em jniLibs/ — recurso correspondente desligado no APK."
+  fi
+done
 
 "$BT/zipalign" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 

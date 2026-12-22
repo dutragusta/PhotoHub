@@ -25,7 +25,9 @@ colar no Termux com `bash conta.sh` (limpe a área de transferência depois).
 - Senha do painel e token nunca são salvos pelo app.
 - HTTP sem TLS só é permitido para `127.0.0.1`/`localhost`
   (`res/xml/network_security_config.xml`); o login do Google é HTTPS.
-- `allowBackup=false`, sem permissões além de INTERNET.
+- `allowBackup=false`. Permissões: INTERNET, serviço em primeiro plano
+  (notificação fixa do servidor), notificações, WakeLock parcial e boot
+  (religar o servidor se estava ligado).
 - O APK é instalado por fora da Play Store: só instale builds cuja origem e
   assinatura você conhece, e confira o código-fonte neste repositório.
 
@@ -162,3 +164,90 @@ Roteiro: instale o APK `1.3-proto` por cima do atual e repita o roteiro da
 fase 2 (login standalone → foto de teste → conferir o álbum **PhotoHub
 Standalone** no Google Fotos). O token do teste anterior já foi consumido/
 expirou; é só entrar de novo.
+
+### Servidor completo no APK (`2.0`, versionCode 5)
+
+Confirmado no Moto G9 Play com o `1.3-proto`: login standalone e foto de
+teste fecharam o ciclo — álbum **PhotoHub Standalone** criado, qualidade
+original e "não consome espaço". A versão 2.0 porta o servidor inteiro para
+dentro do app, sem Termux:
+
+- **Serviço em primeiro plano** (`HubService`): notificação fixa "PhotoHub
+  rodando", WakeLock parcial enquanto ligado, preferência salva e
+  `BootReceiver` que religa o servidor após reiniciar o aparelho se ele
+  estava ligado. Botões **Ligar/Desligar servidor** na tela inicial.
+- **Portal de convidados** (`PortalServer`, ServerSocket puro, sem
+  biblioteca): escuta em `0.0.0.0:8787` e replica a API do `server.mjs` —
+  `GET /`, `/app.js`, `/style.css` (assets copiados da raiz do repo no
+  build, `MODE_HERE=portal`) e `POST /info`, `/start`, `/part` (partes de
+  2 MiB com retomada por offset), `/status`, com os mesmos headers
+  (`X-PH`/`X-Link`/`X-Id`/`X-Offset`), validações (link ativo/expirado,
+  cota do convite, 3.000 arquivos, 4 GiB por arquivo, formatos e magic
+  bytes, reserva de 512 MiB livres) e limites de tamanho de request.
+  **Não há porta administrativa**: o painel é a UI nativa do app, com
+  acesso direto ao banco.
+- **Banco e fila** (`HubDb` + `HubEngine`): SQLite Android com o mesmo
+  esquema `links`/`jobs` (incl. `album` e `mediakey`) e os mesmos estados
+  (`recebendo`, `fila`, `enviando`, `confirmado`, `revisar`, `falha`,
+  `duplicado`, `cópia`, `expirado`), na pasta privada do app
+  (`files/photohub/`). Dedup por SHA-256, retry com backoff, espera de 60s
+  para parear Live Photo (`--pair-live-photos`), staging com o nome
+  original, upload com `--threads 1 --no-tui --album <álbum>` e confirmação
+  automática só com prova no JSON do gotohp; erro de álbum ou JSON ilegível
+  vai para `revisar` mantendo a cópia local. Sem conta conectada, a fila
+  espera sem queimar tentativas.
+- **Painel nativo**: criar link (título, álbum com default = título, dias,
+  GiB; token `SecureRandom` de 24 bytes em hex), listar links com **Copiar
+  link**, **Compartilhar** (Intent) e **Revogar**, listar recebimentos
+  recentes com estado (e Confirmar backup/Reenviar quando aplicável) e
+  mostrar a conta standalone conectada, com aviso se não houver.
+- **Túnel público** (`TunnelManager`): cloudflared oficial linux/arm64
+  embutido como `libcloudflared.so` (versão fixa e SHA-256 conferido pelo
+  `build-cloudflared.sh`). **Ligar túnel público** executa
+  `tunnel --no-autoupdate --url http://127.0.0.1:8787`, captura a URL
+  `https://*.trycloudflare.com` da saída e passa a usá-la como base dos
+  links; **Desligar** mata o processo. A URL do quick tunnel muda a cada
+  vez que o túnel liga. Atenção: o binário oficial é estático/sem cgo, então
+  o comportamento de DNS dele no Android ainda precisa ser confirmado no
+  aparelho; se falhar por DNS (mesmo problema do gotohp no `1.2-proto`), a
+  alternativa é compilar o cloudflared do fonte com cgo+NDK, como o
+  `build-gotohp.sh` faz.
+
+Compilar a 2.0:
+
+```bash
+bash build-gotohp.sh       # libgotohp.so (cgo+NDK)
+bash build-cloudflared.sh  # libcloudflared.so (oficial, checksum conferido)
+bash build-apk.sh          # assets do portal + os dois binários, sem compressão
+```
+
+O APK fica em ~56 MB (gotohp ~20 MB + cloudflared ~37 MB), só arm64. O fluxo
+Termux (senha do painel + **Entrar com Google**) e os botões standalone de
+teste continuam funcionando como antes.
+
+Roteiro de teste no aparelho:
+
+1. Instale o APK 2.0 por cima do atual (mesma assinatura) e abra o app.
+   A conta standalone já conectada continua valendo.
+2. Toque em **Ligar servidor** e aceite a permissão de notificações. Deve
+   aparecer a notificação fixa "PhotoHub rodando".
+3. Toque em **Ligar túnel público** e aguarde a URL
+   `https://*.trycloudflare.com` aparecer no painel. Se aparecer erro de
+   DNS, anote a mensagem — é o ponto ainda não confirmado do cloudflared
+   oficial no Android.
+4. Crie um link (ex.: título "Teste", 1 dia, 1 GiB). O link já sai copiado,
+   com a URL do túnel (ou o IP local, sem túnel).
+5. Abra o link em outro aparelho (ou no iPhone, fora do Wi-Fi de casa se o
+   túnel estiver ligado), envie uma foto descartável e acompanhe até o
+   "✅ Salvo no álbum — pode apagar do celular".
+6. Confira no Google Fotos: álbum criado, nome original, qualidade
+   original e "não consome espaço". No app, o recebimento deve estar
+   `confirmado`.
+7. Teste também: apagar a tela durante um envio, revogar o link e tentar
+   abrir de novo, e reiniciar o aparelho com o servidor ligado (ele deve
+   voltar sozinho; o túnel, não — a URL muda ao religar).
+
+Limitações conhecidas: só arm64; o aparelho precisa ficar ligado, na tomada
+e com internet (ele é o servidor); a URL do quick tunnel é temporária e
+muda a cada religamento; o banco/fila do standalone são separados dos do
+Termux; integração com o Google Fotos continua não oficial.

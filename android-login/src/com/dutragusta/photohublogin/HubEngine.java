@@ -1,0 +1,484 @@
+package com.dutragusta.photohublogin;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.system.Os;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Motor do PhotoHub standalone: fila, dedup, pareamento Live Photo e upload
+ * pelo gotohp embutido. Replica o comportamento do worker do server.mjs
+ * (branch feature/album-standalone): confirmação automática só com prova no
+ * JSON do gotohp (success+mediaKey ou remote-duplicate); erro de álbum ou
+ * JSON ilegível deixa o job em "revisar" com a cópia local guardada.
+ */
+final class HubEngine {
+
+    static final long CHUNK = 2L << 20;          // 2 MiB
+    static final long GIB = 1L << 30;
+    private static final long PAIR_WAIT_SECONDS = 60;
+    private static final long RETRY_BASE_SECONDS = 30;
+
+    private static HubEngine instance;
+
+    private final Context context;
+    private final HubDb db;
+    private final File root;
+    private final Set<String> busy = new HashSet<>();
+    private volatile boolean running;
+    private Thread workerThread;
+    private long lastClean;
+
+    static synchronized HubEngine get(Context context) {
+        if (instance == null) instance = new HubEngine(context.getApplicationContext());
+        return instance;
+    }
+
+    /** Pasta privada com banco e arquivos recebidos (equivalente a ~/.photohub). */
+    static File rootDir(Context context) {
+        File root = new File(context.getFilesDir(), "photohub");
+        if (!root.exists()) root.mkdirs();
+        return root;
+    }
+
+    private HubEngine(Context context) {
+        this.context = context;
+        this.root = rootDir(context);
+        this.db = HubDb.get(context);
+    }
+
+    File root() {
+        return root;
+    }
+
+    HubDb db() {
+        return db;
+    }
+
+    File file(String id) {
+        return new File(root, id);
+    }
+
+    File gotohpBinary() {
+        return new File(context.getApplicationInfo().nativeLibraryDir, "libgotohp.so");
+    }
+
+    // ---------- ciclo de vida ----------
+
+    synchronized void start() {
+        if (running) return;
+        // Interrupção durante envio: volta para revisão, como no Node.
+        db.exec("UPDATE jobs SET state='revisar',note='Interrupção durante o envio' "
+                + "WHERE state='enviando'");
+        for (HubDb.Job job : db.jobsByState("recebendo")) {
+            if (job.off == job.size) finish(job.id);
+        }
+        clean();
+        running = true;
+        workerThread = new Thread(this::loop, "photohub-fila");
+        workerThread.setDaemon(true);
+        workerThread.start();
+    }
+
+    synchronized void stop() {
+        running = false;
+        if (workerThread != null) workerThread.interrupt();
+        workerThread = null;
+    }
+
+    boolean isRunning() {
+        return running;
+    }
+
+    private void loop() {
+        while (running) {
+            try {
+                workOnce();
+                if (System.currentTimeMillis() - lastClean > 60000) clean();
+            } catch (Exception ignored) {
+                // A fila não pode morrer por um erro pontual.
+            }
+            try {
+                Thread.sleep(1000);
+            } catch (InterruptedException e) {
+                if (!running) return;
+            }
+        }
+    }
+
+    // ---------- recebimento / dedup / pareamento ----------
+
+    static String extOf(String name) {
+        String lower = name == null ? "" : name.toLowerCase();
+        int dot = lower.lastIndexOf('.');
+        return dot >= 0 ? lower.substring(dot + 1) : lower;
+    }
+
+    static String stemOf(String name) {
+        return (name == null ? "" : name).replaceFirst("\\.[^.]*$", "").toLowerCase();
+    }
+
+    private static final Set<String> PAIR_PHOTO =
+            new HashSet<>(Arrays.asList("heic", "heif", "jpg", "jpeg"));
+    private static final Set<String> PAIR_VIDEO =
+            new HashSet<>(Arrays.asList("mov", "mp4"));
+
+    static boolean pairable(String name) {
+        return PAIR_PHOTO.contains(extOf(name)) || PAIR_VIDEO.contains(extOf(name));
+    }
+
+    private HubDb.Job pairOf(HubDb.Job job, String... states) {
+        for (HubDb.Job other : db.linkJobsInStates(job.link, states)) {
+            if (other.id.equals(job.id)) continue;
+            if (!stemOf(other.name).equals(stemOf(job.name))) continue;
+            boolean minePhoto = PAIR_PHOTO.contains(extOf(job.name));
+            boolean otherPhoto = PAIR_PHOTO.contains(extOf(other.name));
+            boolean mineVideo = PAIR_VIDEO.contains(extOf(job.name));
+            boolean otherVideo = PAIR_VIDEO.contains(extOf(other.name));
+            if ((minePhoto && otherVideo) || (mineVideo && otherPhoto)) return other;
+        }
+        return null;
+    }
+
+    String sha256(File file) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) digest.update(buffer, 0, read);
+        }
+        StringBuilder hex = new StringBuilder(64);
+        for (byte b : digest.digest()) hex.append(String.format("%02x", b));
+        return hex.toString();
+    }
+
+    /** Arquivo completo recebido: dedup por SHA-256 e entrada na fila. */
+    void finish(String jobId) {
+        synchronized (busy) {
+            if (busy.contains(jobId)) return;
+            busy.add(jobId);
+        }
+        try {
+            HubDb.Job job = db.getJob(jobId);
+            if (job == null || !"recebendo".equals(job.state) || job.off != job.size) return;
+            String digest = sha256(file(job.id));
+            HubDb.Job prior = db.jobByDigest(digest);
+            ContentValues values = new ContentValues();
+            if (prior != null && !prior.id.equals(job.id)) {
+                values.put("state", "duplicado");
+                values.put("note", prior.id);
+                db.updateJob(job.id, values);
+                file(job.id).delete();
+            } else {
+                HubDb.Job partner = pairable(job.name) ? pairOf(job, "fila") : null;
+                if (partner != null) {
+                    ContentValues due = new ContentValues();
+                    due.put("due", 0);
+                    db.updateJob(partner.id, due);
+                }
+                values.put("state", "fila");
+                values.put("digest", digest);
+                values.put("due", pairable(job.name) && partner == null
+                        ? HubDb.now() + PAIR_WAIT_SECONDS : 0);
+                db.updateJob(job.id, values);
+            }
+        } catch (Exception ignored) {
+            // Sem hash não entra na fila; o job fica "recebendo" para retomada.
+        } finally {
+            synchronized (busy) {
+                busy.remove(jobId);
+            }
+        }
+    }
+
+    boolean isBusy(String jobId) {
+        synchronized (busy) {
+            return busy.contains(jobId);
+        }
+    }
+
+    void clean() {
+        lastClean = System.currentTimeMillis();
+        db.exec("UPDATE jobs SET state='expirado' WHERE state='recebendo' "
+                + "AND off<size AND updated<?", HubDb.now() - 86400);
+        for (HubDb.Job job : db.jobsByState("confirmado", "expirado", "duplicado")) {
+            File local = file(job.id);
+            if (!"duplicado".equals(job.state) && !local.exists()) continue;
+            local.delete();
+            ContentValues values = new ContentValues();
+            if ("duplicado".equals(job.state)) {
+                values.put("note", "limpo");
+                values.put("state", "cópia");
+                db.updateJob(job.id, values);
+            } else if ("expirado".equals(job.state)) {
+                values.put("note", "limpo");
+                db.updateJob(job.id, values);
+            }
+        }
+    }
+
+    // ---------- conta standalone ----------
+
+    static final class ExecResult {
+        final int exitCode;
+        final boolean timedOut;
+        final String output;
+
+        ExecResult(int exitCode, boolean timedOut, String output) {
+            this.exitCode = exitCode;
+            this.timedOut = timedOut;
+            this.output = output;
+        }
+    }
+
+    ExecResult execGotohp(List<String> args, long timeoutSeconds) {
+        StringBuilder output = new StringBuilder();
+        try {
+            List<String> command = new ArrayList<>();
+            command.add(gotohpBinary().getAbsolutePath());
+            command.addAll(args);
+            ProcessBuilder builder = new ProcessBuilder(command);
+            builder.environment().put("HOME", context.getFilesDir().getAbsolutePath());
+            builder.environment().put("TMPDIR", context.getCacheDir().getAbsolutePath());
+            builder.redirectErrorStream(true);
+            Process process = builder.start();
+            process.getOutputStream().close();
+            Thread reader = new Thread(() -> {
+                try (BufferedReader lines = new BufferedReader(new InputStreamReader(
+                        process.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = lines.readLine()) != null) {
+                        synchronized (output) {
+                            if (output.length() < 16 * 1024 * 1024) {
+                                output.append(line).append("\n");
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            });
+            reader.start();
+            boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            if (!finished) process.destroyForcibly();
+            reader.join(2000);
+            synchronized (output) {
+                return new ExecResult(finished ? process.exitValue() : -1,
+                        !finished, output.toString());
+            }
+        } catch (Exception e) {
+            return new ExecResult(-1, false, "");
+        }
+    }
+
+    /** Conta ativa do gotohp embutido, ou "" se nenhuma. */
+    String activeAccount() {
+        if (!gotohpBinary().exists()) return "";
+        ExecResult list = execGotohp(Arrays.asList("creds", "list"), 60);
+        for (String line : list.output.split("\n")) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("*")) {
+                String account = trimmed.substring(1).trim();
+                if (!account.isEmpty()) return account.split("\\s+")[0];
+            }
+        }
+        return "";
+    }
+
+    // ---------- worker de upload ----------
+
+    private static String safeName(String name) {
+        String base = new File(name == null ? "" : name).getName()
+                .replaceAll("[\\u0000-\\u001f/\\\\]", "_").trim();
+        return base.isEmpty() || base.equals(".") || base.equals("..") ? "arquivo" : base;
+    }
+
+    private JSONObject parseSummary(String out) {
+        if (out == null) return null;
+        for (int i = out.lastIndexOf('{'); i >= 0; i = out.lastIndexOf('{', i - 1)) {
+            try {
+                JSONObject json = new JSONObject(out.substring(i));
+                if (json.optJSONArray("results") != null) return json;
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    private void workOnce() {
+        HubDb.Job first = db.firstQueued();
+        if (first == null) return;
+        if (!gotohpBinary().exists()) return;
+        // Sem conta conectada a fila espera, sem queimar tentativas.
+        if (activeAccount().isEmpty()) return;
+
+        HubDb.Job partner = pairable(first.name) ? pairOf(first, "fila") : null;
+        List<HubDb.Job> batch = new ArrayList<>();
+        batch.add(first);
+        if (partner != null) batch.add(partner);
+
+        File stage = new File(root, ".upload-" + db.token());
+        try {
+            for (HubDb.Job job : batch) {
+                ContentValues values = new ContentValues();
+                values.put("state", "enviando");
+                values.put("tries", job.tries + 1);
+                db.updateJob(job.id, values);
+            }
+            for (HubDb.Job job : batch) {
+                if (!sha256(file(job.id)).equals(job.digest)) {
+                    throw new IllegalStateException("integridade");
+                }
+            }
+            if (!stage.mkdirs()) throw new IllegalStateException("staging");
+            List<File> paths = new ArrayList<>();
+            for (HubDb.Job job : batch) {
+                String name = safeName(job.name);
+                File dest = new File(stage, name);
+                int n = 1;
+                while (dest.exists()) {
+                    dest = new File(stage, name.replaceFirst("(\\.[^.]*)$",
+                            "-" + (++n) + "$1"));
+                }
+                try {
+                    Os.link(file(job.id).getAbsolutePath(), dest.getAbsolutePath());
+                } catch (Exception e) {
+                    copy(file(job.id), dest);
+                }
+                paths.add(dest);
+            }
+            HubDb.Link link = db.getLink(first.link);
+            String album = link != null ? link.album : "PhotoHub";
+            List<String> args = new ArrayList<>();
+            args.add("upload");
+            for (File path : paths) args.add(path.getAbsolutePath());
+            args.addAll(Arrays.asList("--threads", "1", "--no-tui", "--album", album));
+            if (partner != null) args.add("--pair-live-photos");
+
+            ExecResult result = execGotohp(args, 3600);
+            JSONObject summary = parseSummary(result.output);
+            if (summary == null) {
+                if (result.exitCode != 0 || result.timedOut) {
+                    throw new CliFailure(result.exitCode);
+                }
+                for (HubDb.Job job : batch) {
+                    ContentValues values = new ContentValues();
+                    values.put("state", "revisar");
+                    values.put("note",
+                            "CLI retornou 0 sem confirmação. Confira no Google Fotos.");
+                    db.updateJob(job.id, values);
+                }
+                return;
+            }
+            JSONArray results = summary.optJSONArray("results");
+            JSONObject albumJson = summary.optJSONObject("album");
+            String albumError = albumJson != null ? albumJson.optString("error", "") : "";
+            for (int i = 0; i < batch.size(); i++) {
+                HubDb.Job job = batch.get(i);
+                JSONObject r = resultFor(results, paths.get(i).getName());
+                ContentValues values = new ContentValues();
+                if (!albumError.isEmpty()) {
+                    values.put("state", "revisar");
+                    values.put("note",
+                            "Enviado, mas o álbum falhou: confira no Google Fotos");
+                    if (r != null && !r.optString("mediaKey", "").isEmpty()) {
+                        values.put("mediakey", r.optString("mediaKey"));
+                    }
+                } else if (r != null && r.optBoolean("success", false)
+                        && !r.optString("mediaKey", "").isEmpty()) {
+                    values.put("state", "confirmado");
+                    values.put("note", "salvo no álbum");
+                    values.put("mediakey", r.optString("mediaKey"));
+                } else if (r != null && r.optBoolean("skipped", false)
+                        && "remote-duplicate".equals(r.optString("skipCode", ""))) {
+                    values.put("state", "confirmado");
+                    values.put("note", "já estava no Google Fotos");
+                    if (!r.optString("mediaKey", "").isEmpty()) {
+                        values.put("mediakey", r.optString("mediaKey"));
+                    }
+                } else {
+                    boolean again = job.tries < 4;
+                    values.put("state", again ? "fila" : "falha");
+                    values.put("note", "Falha no CLI");
+                    values.put("due", HubDb.now() + RETRY_BASE_SECONDS * (1L << job.tries));
+                }
+                db.updateJob(job.id, values);
+            }
+            clean();
+        } catch (Exception e) {
+            for (HubDb.Job job : batch) {
+                HubDb.Job current = db.getJob(job.id);
+                if (current == null || !"enviando".equals(current.state)) continue;
+                boolean integrity = "integridade".equals(e.getMessage());
+                boolean again = job.tries < 4 && e instanceof CliFailure;
+                ContentValues values = new ContentValues();
+                values.put("state", again ? "fila" : "falha");
+                values.put("note", integrity ? "Integridade divergente"
+                        : "Falha no CLI " + (e instanceof CliFailure
+                                ? String.valueOf(((CliFailure) e).code)
+                                : "ou interrupção"));
+                values.put("due", HubDb.now() + RETRY_BASE_SECONDS * (1L << job.tries));
+                db.updateJob(job.id, values);
+            }
+        } finally {
+            deleteRecursively(stage);
+        }
+    }
+
+    private JSONObject resultFor(JSONArray results, String fileName) {
+        if (results == null) return null;
+        for (int i = 0; i < results.length(); i++) {
+            JSONObject r = results.optJSONObject(i);
+            if (r == null) continue;
+            JSONArray paths = r.optJSONArray("paths");
+            if (paths != null) {
+                for (int j = 0; j < paths.length(); j++) {
+                    if (fileName.equals(new File(paths.optString(j, "")).getName())) return r;
+                }
+            } else if (fileName.equals(new File(r.optString("path", "")).getName())) {
+                return r;
+            }
+        }
+        return null;
+    }
+
+    private static void copy(File from, File to) throws Exception {
+        try (FileInputStream in = new FileInputStream(from);
+             FileOutputStream out = new FileOutputStream(to)) {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+        }
+    }
+
+    private static void deleteRecursively(File file) {
+        if (file == null || !file.exists()) return;
+        File[] children = file.listFiles();
+        if (children != null) for (File child : children) deleteRecursively(child);
+        file.delete();
+    }
+
+    private static final class CliFailure extends Exception {
+        final int code;
+
+        CliFailure(int code) {
+            super("cli " + code);
+            this.code = code;
+        }
+    }
+}

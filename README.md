@@ -2,6 +2,41 @@
 
 Portal de recebimento privado por convite. O Node.js roda no Termux e usa SQLite integrado. O adaptador chama o gotohp-cli em Debian ARM64 via PRoot, que executa programas Linux no Android sem root. O pacote contém o código do PhotoHub. O CLI é um projeto independente baixado e compilado no aparelho.
 
+## Modo standalone: tudo no APK, sem Termux (2.0)
+
+A partir da versão 2.0, o app Android (`android-login/`) também roda o
+PhotoHub inteiro sozinho, sem Termux/proot/Debian: portal de convidados,
+painel nativo, geração de links com álbum, fila de upload e túnel público,
+com o gotohp e o cloudflared embutidos no APK (~56 MB, só arm64). O modo
+Termux abaixo continua funcionando em paralelo; banco e fila dos dois modos
+são separados.
+
+Uso rápido:
+
+1. Instale o APK 2.0 no aparelho servidor (ex.: Moto G9 Play), abra o app e
+   toque em **Entrar com Google (standalone)** para conectar a conta dedicada.
+2. Toque em **Ligar servidor** (notificação fixa "PhotoHub rodando"; o
+   aparelho precisa ficar ligado, na tomada e com internet) e aceite a
+   permissão de notificações.
+3. Para receber de fora da rede local, toque em **Ligar túnel público** e
+   aguarde a URL `https://*.trycloudflare.com` (quick tunnel gratuito; a URL
+   muda a cada vez que o túnel religa). Sem túnel, os links só abrem na mesma
+   rede Wi-Fi, pelo IP local do aparelho.
+4. Em **Novo link de envio**, informe título, álbum (vazio = título), dias e
+   GiB, e toque em **Criar link** — ele já sai copiado. Compartilhe com a
+   pessoa (botões **Copiar link**/**Compartilhar** na lista de links).
+5. A pessoa abre o link no navegador, sobe fotos e vídeos e aguarda o
+   "✅ Salvo no álbum — pode apagar do celular" (confirmação automática só
+   com prova no JSON do gotohp, igual ao modo Termux). Acompanhe os
+   recebimentos e revogue links no painel do app.
+
+Detalhes de implementação, compilação (`build-gotohp.sh`,
+`build-cloudflared.sh`, `build-apk.sh`), roteiro de teste completo e
+limitações em [`android-login/README.md`](android-login/README.md). Ponto
+ainda a confirmar no aparelho: o cloudflared oficial embutido é
+estático/sem cgo; se o túnel falhar por DNS no Android, a alternativa é
+compilá-lo do fonte com cgo+NDK, como o gotohp.
+
 ## Passo a passo completo (do zero ao primeiro upload)
 
 Testado de ponta a ponta em 22/12/2026 num Moto G9 Play: foto enviada pelo link de convite chegou ao Google Fotos em **qualidade original** e com o aviso **“Este item não consome espaço no armazenamento da sua conta”**. A integração continua não oficial e pode mudar; preserve outra cópia dos originais.
