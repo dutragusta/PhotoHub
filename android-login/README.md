@@ -165,7 +165,7 @@ fase 2 (login standalone → foto de teste → conferir o álbum **PhotoHub
 Standalone** no Google Fotos). O token do teste anterior já foi consumido/
 expirou; é só entrar de novo.
 
-### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.2`, versionCode 7; melhorias na `2.1`, versionCode 8; correções na `2.2`, versionCode 9; miniaturas no portal na `2.3`, versionCode 10; pacote completo na `2.4`, versionCode 11; editar link, link automático do álbum e melhorias 1–5 na `2.5`, versionCode 12; lista de links compacta com menu ••• na `2.6`, versionCode 13)
+### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.2`, versionCode 7; melhorias na `2.1`, versionCode 8; correções na `2.2`, versionCode 9; miniaturas no portal na `2.3`, versionCode 10; pacote completo na `2.4`, versionCode 11; editar link, link automático do álbum e melhorias 1–5 na `2.5`, versionCode 12; lista de links compacta com menu ••• na `2.6`, versionCode 13; interface Dark premium, navegação inferior, ajuda "!" dentro das caixas, aviso da conta secundária e backup automático de pasta vigiada na `2.7`, versionCode 14)
 
 Confirmado no Moto G9 Play com o `1.3-proto`: login standalone e foto de
 teste fecharam o ciclo — álbum **PhotoHub Standalone** criado, qualidade
@@ -228,7 +228,7 @@ dentro do app, sem Termux:
   a rede permitir saída TCP/853); o cgo conserta a resolução dos hosts
   seguintes via DNS do sistema.
 
-Compilar a 2.6:
+Compilar a 2.7:
 
 ```bash
 bash build-gotohp.sh       # libgotohp.so (cgo+NDK)
@@ -243,7 +243,7 @@ teste continuam funcionando como antes.
 
 Roteiro de teste no aparelho:
 
-1. Instale o APK 2.6 por cima do atual (mesma assinatura) e abra o app.
+1. Instale o APK 2.7 por cima do atual (mesma assinatura) e abra o app.
    A conta standalone já conectada continua valendo.
 2. Toque em **Ligar servidor** e aceite a permissão de notificações. Deve
    aparecer a notificação fixa "PhotoHub rodando".
@@ -467,3 +467,30 @@ Pacote 2.6 (versionCode 13):
 - Java conferido com `javac`; painel web espelha o menu (••• com
   lista suspensa) e o resumo curto. Só valida no aparelho: abertura do
   menu, toque e rolagem da lista no Moto G9.
+
+Pacote 2.7 (versionCode 14):
+
+- **Interface Dark premium** (variação 2 + cards espaçados/botões grandes
+  da variação 1) com **barra de navegação inferior** de 5 abas (Início,
+  Links, Recebidos, Backup, Ajustes), estado preservado ao trocar de aba.
+- **Ajuda "!" dentro de cada caixa de entrada**, no canto direito
+  interno (campo com padding direito reservado), no app e no painel web:
+  tocar abre a explicação do campo e o efeito de preencher/deixar vazio.
+- **Aviso da conta secundária** na tela de login (standalone e Termux) e
+  no README: rota não oficial, o Google pode limitar/deslogar/encerrar a
+  conta; nunca usar conta principal, de trabalho ou de estudos; manter
+  outra cópia dos originais importantes.
+- **Backup automático (pasta vigiada)** na aba Backup: pasta escolhida
+  via `ACTION_OPEN_DOCUMENT_TREE` com permissão persistente, varredura
+  recursiva (até 6 níveis, mesmos formatos do portal, até 4 GiB/arquivo,
+  arquivo com menos de 60s aguarda a próxima), lotes de até 20 com par
+  Live Photo, álbum configurável com reuso de key, confirmação só com
+  prova do JSON do gotohp, registro persistente
+  (`backup-auto-registro.json`: documentId+tamanho+modificação e hash
+  SHA-256) para não reenviar confirmado, varredura a cada 15 min com o
+  serviço ligado + ao abrir o app, religa após boot junto com o serviço,
+  status e desativar na aba Backup. **Nunca apaga o original** no modo
+  vigiado. Sem conta conectada, a varredura espera o login sem queimar
+  tentativas. Limites: depende do serviço ligado (notificação fixa) e da
+  permissão da pasta continuar válida; arquivo sem confirmação segura
+  continua pendente e tenta de novo na próxima varredura.

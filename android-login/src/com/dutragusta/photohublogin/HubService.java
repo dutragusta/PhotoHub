@@ -76,6 +76,7 @@ public class HubService extends Service {
         // Sobe portal e fila ANTES da notificação, para o texto dela já
         // refletir a porta real (ou o erro de bind).
         HubEngine.get(this).start();
+        if (AutoBackup.enabled(this)) AutoBackup.startScheduler(this);
         portal = new PortalServer(this);
         try {
             portal.start();
@@ -118,6 +119,7 @@ public class HubService extends Service {
     public void onDestroy() {
         running = false;
         if (portal != null) portal.stop();
+        AutoBackup.stopScheduler();
         HubEngine.get(this).stop();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         super.onDestroy();

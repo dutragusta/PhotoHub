@@ -2,7 +2,7 @@
 
 Portal de recebimento privado por convite. O Node.js roda no Termux e usa SQLite integrado. O adaptador chama o gotohp-cli em Debian ARM64 via PRoot, que executa programas Linux no Android sem root. O pacote contém o código do PhotoHub. O CLI é um projeto independente baixado e compilado no aparelho.
 
-## Modo standalone: tudo no APK, sem Termux (2.6)
+## Modo standalone: tudo no APK, sem Termux (2.7)
 
 A partir da versão 2.0, o app Android (`android-login/`) também roda o
 PhotoHub inteiro sozinho, sem Termux/proot/Debian: portal de convidados,
@@ -11,9 +11,11 @@ com o gotohp e o cloudflared embutidos no APK (~56 MB, só arm64). O modo
 Termux abaixo continua funcionando em paralelo; banco e fila dos dois modos
 são separados.
 
+> ⚠️ **Aviso importante:** o PhotoHub usa uma rota não oficial do Google Fotos. O Google pode limitar, deslogar ou até encerrar a conta conectada a qualquer momento. Use sempre uma conta Google secundária, criada só pra isso — nunca sua conta principal, de trabalho ou de estudos. Mantenha outra cópia das fotos importantes: não deixe o PhotoHub ser o único lugar onde elas existem.
+
 Uso rápido:
 
-1. Instale o APK 2.6 no aparelho servidor (ex.: Moto G9 Play), abra o app e
+1. Instale o APK 2.7 no aparelho servidor (ex.: Moto G9 Play), abra o app e
    toque em **Entrar com Google (standalone)** para conectar a conta dedicada.
 2. Toque em **Ligar servidor** (notificação fixa "PhotoHub rodando"; o
    aparelho precisa ficar ligado, na tomada e com internet) e aceite a
@@ -132,6 +134,39 @@ Uso rápido:
 > largura, os últimos espremiam e quebravam letra a letra, esticando a
 > altura da linha. O resumo não repete mais a mesma informação em duas
 > linhas.
+
+> **Novidades da 2.7:** nova interface do app Android no tema **Dark premium** (variação 2, com os
+> cards espaçados e botões grandes da variação 1): fundo escuro, verde neon
+> suave como acento, cabeçalho com logo, seções em cards arredondados (Conta
+> Google, Servidor, Backup próprio), status do servidor/túnel em verde bem
+> visível, botões de toque grandes (56dp; primários em verde, desligar/apagar
+> em vermelho escuro), campos e barras de progresso no mesmo tema e diálogos
+> escuros. Junto vem a **barra de navegação inferior** com 5 abas —
+> **Início** (conta standalone + servidor/túnel), **Links** (criar,
+> lista com menu ••• e encerrados), **Recebidos** (por dispositivo,
+> apelidos, limpar), **Backup** (backup próprio) e **Ajustes** (login
+> pelo Termux) — aba ativa em verde neon, mensagem de status visível
+> acima da barra em qualquer aba e estado preservado ao trocar de aba.
+> Junto vem o botão de **ajuda "!"** dentro de cada caixa de entrada,
+> no canto direito interno (o campo reserva espaço para o texto não
+> passar por baixo da bolinha)
+> (nome do evento, álbum, link do álbum compartilhado, validade, limite
+> em GiB, álbum do backup próprio, senha do painel e apelido do
+> dispositivo — inclusive no diálogo de editar link): tocar abre a
+> explicação do campo, o que acontece se preencher ou deixar vazio. O
+> painel web ganhou o mesmo "!" dentro dos campos de criar/editar link
+> e na senha. A tela de login ganhou o **aviso da conta secundária**
+> (rota não oficial; nunca a conta principal). E a aba Backup ganhou o
+> **backup automático (pasta vigiada)**: escolha uma pasta do aparelho
+> (ex.: DCIM/Camera, permissão permanente via seletor do Android) e
+> foto/vídeo novo sobe sozinho para o álbum configurado (vazio =
+> biblioteca), com varredura a cada 15 min com o serviço ligado e ao
+> abrir o app; o que já confirmou não sobe de novo (registro por
+> arquivo e hash), arquivo com menos de 1 minuto espera a próxima
+> varredura e o original **nunca** é apagado automaticamente — apagar
+> continua manual. Status (pasta, pendentes, último envio) e botão de
+> desativar ficam na aba Backup; ativado, religa após reiniciar o
+> aparelho junto com o serviço.
 
 Detalhes de implementação, compilação (`build-gotohp.sh`,
 `build-cloudflared.sh`, `build-zxing.sh`, `build-apk.sh`), roteiro de teste completo e

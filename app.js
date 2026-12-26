@@ -671,7 +671,26 @@ function restoreUploads(){
  confirmSaved(card)
  }
 }
+
+// Ajuda dos campos (botão "!" à direita de cada caixa), igual ao app.
+const FIELD_HELP={
+ evento:['Nome do evento','É o título que a pessoa vê ao abrir o link de envio.\n\nSe preencher: a página mostra esse nome (ex.: "Natal em família").\nSe deixar vazio: vira "Envio de fotos".\n\nO nome do evento não vai para o Google Fotos — ele só aparece lá se você repetir o mesmo nome no campo Álbum. Máximo de 80 caracteres.'],
+ album:['Álbum','É o álbum do Google Fotos onde as fotos enviadas por este link vão parar.\n\nSe preencher: as fotos entram nesse álbum. Links diferentes com o mesmo nome de álbum mandam para o mesmo álbum.\nSe deixar vazio: sem álbum — as fotos vão direto para a biblioteca do Google Fotos.\n\nPara o álbum ter o nome do evento, repita o nome aqui. Máximo de 80 caracteres e não pode ser "AUTO".'],
+ share:['Link do álbum compartilhado','Campo opcional: o endereço do álbum no Google Fotos, para a pessoa ver as fotos depois de enviar.\n\nSe deixar vazio: com o álbum preenchido, o botão "Ver suas fotos" entra sozinho na página da pessoa após o primeiro upload.\nSe colar a URL longa do álbum (photos.google.com/album/AF1Qip…): os envios caem nesse álbum que já existe, e o botão usa esse link.\nLink curto (photos.app.goo.gl) só serve para ver: ele não identifica o álbum e o envio pode criar outro com o mesmo nome.\n\nPara a pessoa ver sem login, compartilhe o álbum uma vez no Google Fotos.'],
+ dias:['Dias','Por quantos dias o link aceita envios, contando de hoje. De 1 a 365 dias (o padrão é 7).\n\nNa edição, deixar vazio mantém a validade atual; preencher num link já vencido faz ele voltar a valer pelo novo prazo. Quando o prazo acaba, o link vai para "Links encerrados" e dá para reativar. As fotos já enviadas não são afetadas.'],
+ gib:['GiB','O limite total de espaço que este link pode receber, somando todas as pessoas. De 1 a 100 GiB (o padrão é 5).\n\nExemplo: foto de celular tem uns 2–5 MB, então 5 GiB aguenta mais de mil fotos. Quando o limite enche, o link recusa envios novos. Além disso, cada link aceita no máximo 3.000 arquivos e cada arquivo até 4 GiB.'],
+ senha:['Senha','A senha do painel do PhotoHub (criada com o senha.sh). Não é a senha do Google nem a do Termux.\n\nEla libera este painel de administração neste aparelho.']
+}
+function initFieldHelp(){
+ if(typeof document.querySelectorAll!=='function')return
+ for(const b of document.querySelectorAll('.help-btn')){
+  const help=FIELD_HELP[b.dataset?.help]
+  if(!help)continue
+  b.onclick=e=>{e.preventDefault();e.stopPropagation();alert(help[0]+'\n\n'+help[1])}
+ }
+}
 if(admin){
+ initFieldHelp()
  $('mode').textContent='Administração'
  $('login').hidden=!!key
  $('login').onsubmit=async e=>{e.preventDefault();try{

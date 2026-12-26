@@ -14,7 +14,9 @@ import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.graphics.Bitmap;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -36,6 +38,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
@@ -99,10 +102,17 @@ public class MainActivity extends Activity {
     private static final int PICK_BACKUP_GALLERY = 43;
     private static final int PICK_BACKUP_FILES = 44;
     private static final int DELETE_BACKUP = 45;
+    private static final int PICK_AUTO_FOLDER = 46;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private LinearLayout homeLayout;
+    // Barra de navegação inferior: páginas construídas uma vez e só
+    // alternadas por visibilidade (estado, rolagem e seleção do backup
+    // próprio se preservam ao trocar de aba).
+    private final java.util.List<View> tabPages = new ArrayList<>();
+    private final java.util.List<Button> tabButtons = new ArrayList<>();
+    private int currentTab;
     private LinearLayout webLayout;
     private EditText passwordField;
     private TextView statusView;
@@ -156,6 +166,20 @@ public class MainActivity extends Activity {
     private Button backupRetryButton;
     private Button backupDeleteButton;
     private Button backupClearButton;
+    private TextView autoBackupStatusView;
+    private Button autoBackupPickButton;
+    private Button autoBackupScanButton;
+    private Button autoBackupOffButton;
+
+    /** Aviso da conta secundária (rota não oficial), tela de login. */
+    private static final String ACCOUNT_WARNING =
+            "⚠️ Aviso importante: o PhotoHub usa uma rota não oficial do "
+            + "Google Fotos. O Google pode limitar, deslogar ou até "
+            + "encerrar a conta conectada a qualquer momento. Use sempre "
+            + "uma conta Google secundária, criada só pra isso — nunca "
+            + "sua conta principal, de trabalho ou de estudos. Mantenha "
+            + "outra cópia das fotos importantes: não deixe o PhotoHub "
+            + "ser o único lugar onde elas existem.";
     private final List<BackupItem> backupItems = new ArrayList<>();
     private final AtomicBoolean backupCancelFlag = new AtomicBoolean(false);
     private volatile boolean backupRunning;
@@ -212,7 +236,8 @@ public class MainActivity extends Activity {
         TextView view = new TextView(this);
         view.setText(value);
         view.setTextSize(sizeSp);
-        view.setTextColor(Color.rgb(32, 33, 36));
+        view.setTextColor(TEXT);
+        view.setLineSpacing(dp(2), 1.08f);
         if (bold) view.setTypeface(view.getTypeface(), android.graphics.Typeface.BOLD);
         view.setPadding(0, dp(6), 0, dp(6));
         return view;
@@ -222,13 +247,232 @@ public class MainActivity extends Activity {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
-    private void buildHome() {
+    // ---------- tema Dark premium (variação 2 + cards da variação 1) ----------
+    private static final int BG = Color.rgb(7, 13, 10);
+    private static final int CARD = Color.rgb(16, 28, 21);
+    private static final int CARD2 = Color.rgb(22, 38, 28);
+    private static final int STROKE = Color.rgb(35, 61, 45);
+    private static final int ACCENT = Color.rgb(74, 222, 128);
+    private static final int ACCENT_DARK = Color.rgb(5, 46, 22);
+    private static final int TEXT = Color.rgb(240, 253, 244);
+    private static final int MUTED = Color.rgb(167, 190, 175);
+    private static final int DANGER = Color.rgb(248, 113, 113);
+    private static final int DANGER_BG = Color.rgb(69, 26, 26);
+
+    private GradientDrawable rounded(int fill, int stroke, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(dp(radiusDp));
+        if (stroke != 0) d.setStroke(Math.max(1, dp(1)), stroke);
+        return d;
+    }
+
+    private LinearLayout card(LinearLayout parent) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(rounded(CARD, STROKE, 20));
+        c.setPadding(dp(18), dp(16), dp(18), dp(16));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(10), 0, dp(10));
+        c.setLayoutParams(lp);
+        parent.addView(c);
+        return c;
+    }
+
+    private TextView sectionTitle(LinearLayout parent, String value) {
+        TextView t = text(value.toUpperCase(Locale.US), 13, true);
+        t.setTextColor(ACCENT);
+        t.setLetterSpacing(0.08f);
+        t.setPadding(dp(4), dp(18), 0, dp(2));
+        parent.addView(t);
+        return t;
+    }
+
+    private void styleButton(Button b) {
+        if ("help".equals(b.getTag())) return;
+        String label = b.getText() == null ? "" : b.getText().toString();
+        boolean primary = label.contains("Criar novo link")
+                || label.startsWith("Entrar com Google")
+                || label.startsWith("Ligar ") || label.startsWith("Iniciar backup");
+        boolean danger = label.startsWith("Desligar")
+                || label.startsWith("Apagar do aparelho")
+                || label.startsWith("Limpar recebimentos");
+        b.setAllCaps(false);
+        b.setTextSize(16);
+        b.setTypeface(b.getTypeface(), android.graphics.Typeface.BOLD);
+        b.setMinHeight(dp(56));
+        b.setPadding(dp(18), dp(12), dp(18), dp(12));
+        b.setTextColor(primary ? ACCENT_DARK : danger ? DANGER : TEXT);
+        b.setBackground(rounded(primary ? ACCENT : danger ? DANGER_BG : CARD2,
+                primary ? 0 : STROKE, 16));
+        LinearLayout.LayoutParams lp = b.getLayoutParams() instanceof LinearLayout.LayoutParams
+                ? (LinearLayout.LayoutParams) b.getLayoutParams()
+                : new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (lp.width == ViewGroup.LayoutParams.WRAP_CONTENT
+                && !"•••".equals(label) && !"Apelido".equals(label)
+                && !"✕ Cancelar".equals(label)) {
+            lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+        }
+        lp.setMargins(lp.leftMargin, Math.max(lp.topMargin, dp(6)),
+                lp.rightMargin, Math.max(lp.bottomMargin, dp(6)));
+        b.setLayoutParams(lp);
+    }
+
+    private void styleField(EditText e) {
+        e.setTextColor(TEXT);
+        e.setHintTextColor(MUTED);
+        e.setTextSize(16);
+        e.setMinHeight(dp(56));
+        // Campo com ajuda: reserva o canto direito interno para a
+        // bolinha "!" sobreposta, sem o texto passar por baixo dela.
+        boolean withHelp = "help-field".equals(e.getTag());
+        e.setPadding(dp(16), dp(12), dp(withHelp ? 56 : 16), dp(12));
+        e.setBackground(rounded(BG, STROKE, 14));
+        if (withHelp) return; // layout é do FrameLayout que envolve o campo
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(6), 0, dp(6));
+        e.setLayoutParams(lp);
+    }
+
+    /** Aplica o tema a uma árvore já construída (inclusive itens dinâmicos). */
+    private void applyTheme(View v) {
+        if (v instanceof Button) styleButton((Button) v);
+        else if (v instanceof EditText) styleField((EditText) v);
+        else if (v instanceof ProgressBar) {
+            ProgressBar bar = (ProgressBar) v;
+            bar.setProgressTintList(ColorStateList.valueOf(ACCENT));
+            bar.setProgressBackgroundTintList(ColorStateList.valueOf(CARD2));
+            bar.setIndeterminateTintList(ColorStateList.valueOf(ACCENT));
+        } else if (v instanceof TextView) {
+            TextView t = (TextView) v;
+            if (t.getCurrentTextColor() == Color.rgb(32, 33, 36)) {
+                t.setTextColor(TEXT);
+            }
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) applyTheme(g.getChildAt(i));
+        }
+    }
+
+    private LinearLayout tabPage(LinearLayout parent, String title) {
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(dp(24), dp(32), dp(24), dp(24));
+        column.setPadding(dp(20), dp(28), dp(20), dp(28));
+        column.setBackgroundColor(BG);
+        if (title != null) {
+            TextView t = text(title, 28, true);
+            t.setPadding(0, 0, 0, dp(4));
+            column.addView(t);
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.addView(column);
+        scroll.setVisibility(View.GONE);
+        parent.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        tabPages.add(scroll);
+        return column;
+    }
 
-        column.addView(text("PhotoHub Login", 26, true));
-        column.addView(text(
+    private void switchTab(int index) {
+        currentTab = index;
+        for (int i = 0; i < tabPages.size(); i++) {
+            tabPages.get(i).setVisibility(i == index ? View.VISIBLE : View.GONE);
+        }
+        for (int i = 0; i < tabButtons.size(); i++) {
+            Button b = tabButtons.get(i);
+            boolean active = i == index;
+            b.setTextColor(active ? ACCENT : MUTED);
+            b.setBackground(active ? rounded(CARD2, ACCENT, 16) : null);
+            b.setSelected(active);
+        }
+    }
+
+    private void buildHome() {
+        homeLayout = new LinearLayout(this);
+        homeLayout.setOrientation(LinearLayout.VERTICAL);
+        homeLayout.setBackgroundColor(BG);
+
+        // ----- Aba Início: conta standalone + servidor/túnel -----
+        LinearLayout inicio = tabPage(homeLayout, null);
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView logo = text("✦", 30, true);
+        logo.setTextColor(ACCENT_DARK);
+        logo.setGravity(android.view.Gravity.CENTER);
+        logo.setBackground(rounded(ACCENT, 0, 14));
+        logo.setLayoutParams(new LinearLayout.LayoutParams(dp(56), dp(56)));
+        header.addView(logo);
+        LinearLayout headerTexts = new LinearLayout(this);
+        headerTexts.setOrientation(LinearLayout.VERTICAL);
+        headerTexts.setPadding(dp(14), 0, 0, 0);
+        TextView appTitle = text("PhotoHub", 30, true);
+        appTitle.setPadding(0, 0, 0, 0);
+        headerTexts.addView(appTitle);
+        TextView appSub = text("Servidor de fotos neste aparelho", 14, false);
+        appSub.setTextColor(MUTED);
+        appSub.setPadding(0, 0, 0, 0);
+        headerTexts.addView(appSub);
+        header.addView(headerTexts);
+        inicio.addView(header);
+
+        sectionTitle(inicio, "Conta Google");
+        LinearLayout standaloneCard = card(inicio);
+        standaloneCard.addView(text("Modo standalone (sem Termux)", 19, true));
+        standaloneCard.addView(text(
+                "Protótipo: o gotohp embutido neste app faz o login e o upload "
+                        + "direto, sem o PhotoHub rodando no Termux. A credencial "
+                        + "fica na pasta privada do app, separada da conta do Termux.",
+                15, false));
+
+        TextView accountWarning = text(ACCOUNT_WARNING, 14, false);
+        accountWarning.setTextColor(DANGER);
+        accountWarning.setBackground(rounded(DANGER_BG, DANGER, 14));
+        accountWarning.setPadding(dp(14), dp(12), dp(14), dp(12));
+        standaloneCard.addView(accountWarning);
+
+        standaloneLoginButton = new Button(this);
+        standaloneLoginButton.setText("Entrar com Google (standalone)");
+        standaloneLoginButton.setOnClickListener(v -> startStandaloneLogin());
+        standaloneCard.addView(standaloneLoginButton);
+
+        standaloneUploadButton = new Button(this);
+        standaloneUploadButton.setText("Enviar foto de teste (standalone)");
+        standaloneUploadButton.setOnClickListener(v -> pickTestFile());
+        standaloneCard.addView(standaloneUploadButton);
+
+        sectionTitle(inicio, "Servidor");
+        buildServerStatus(card(inicio));
+        applyTheme(inicio);
+
+        // ----- Aba Links: criar + lista + encerrados -----
+        LinearLayout links = tabPage(homeLayout, "Links de envio");
+        buildLinksSection(card(links));
+        applyTheme(links);
+
+        // ----- Aba Recebidos -----
+        LinearLayout recebidos = tabPage(homeLayout, "Recebimentos");
+        buildJobsSection(card(recebidos));
+        applyTheme(recebidos);
+
+        // ----- Aba Backup próprio -----
+        LinearLayout backup = tabPage(homeLayout, "Backup próprio");
+        buildBackupSection(card(backup));
+        applyTheme(backup);
+
+        // ----- Aba Ajustes: login pelo Termux (avançado/legado) -----
+        LinearLayout ajustes = tabPage(homeLayout, "Ajustes");
+        sectionTitle(ajustes, "Conta Google");
+        LinearLayout loginCard = card(ajustes);
+        loginCard.addView(text("Entrar pelo Termux", 19, true));
+        loginCard.addView(text(
                 "Conecta a conta Google Fotos ao PhotoHub rodando neste aparelho, "
                         + "sem precisar de computador.\n\n"
                         + "1. Deixe o PhotoHub rodando no Termux (bash start.sh).\n"
@@ -238,16 +482,23 @@ public class MainActivity extends Activity {
                         + "PhotoHub local, sem passar por nenhum servidor.",
                 15, false));
 
+        TextView termuxWarning = text(ACCOUNT_WARNING, 14, false);
+        termuxWarning.setTextColor(DANGER);
+        termuxWarning.setBackground(rounded(DANGER_BG, DANGER, 14));
+        termuxWarning.setPadding(dp(14), dp(12), dp(14), dp(12));
+        loginCard.addView(termuxWarning);
+
         passwordField = new EditText(this);
         passwordField.setHint("Senha do painel do PhotoHub");
         passwordField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         passwordField.setSingleLine(true);
-        column.addView(passwordField);
+        addFieldWithHelp(loginCard, passwordField,
+                "Senha do painel", HELP_SENHA);
 
         loginButton = new Button(this);
         loginButton.setText("Entrar com Google");
         loginButton.setOnClickListener(v -> startFlow());
-        column.addView(loginButton);
+        loginCard.addView(loginButton);
 
         retryButton = new Button(this);
         retryButton.setText("Tentar enviar de novo");
@@ -257,57 +508,76 @@ public class MainActivity extends Activity {
             if (standaloneFlow) sendTokenStandalone(pendingToken);
             else sendToken(pendingToken);
         });
-        column.addView(retryButton);
+        loginCard.addView(retryButton);
 
         copyButton = new Button(this);
         copyButton.setText("Copiar token para colar no Termux");
         copyButton.setVisibility(View.GONE);
         copyButton.setOnClickListener(v -> copyToken());
-        column.addView(copyButton);
+        loginCard.addView(copyButton);
 
         Button testButton = new Button(this);
         testButton.setText("Testar gotohp embutido");
         testButton.setOnClickListener(v -> testEmbeddedGotohp());
-        column.addView(testButton);
+        loginCard.addView(testButton);
 
-        column.addView(text("Modo standalone (sem Termux)", 18, true));
-        column.addView(text(
-                "Protótipo: o gotohp embutido neste app faz o login e o upload "
-                        + "direto, sem o PhotoHub rodando no Termux. A credencial "
-                        + "fica na pasta privada do app, separada da conta do Termux.",
-                15, false));
+        ajustes.addView(text(
+                "O login standalone (sem Termux) fica na aba Início. "
+                        + "Esta aba é para quem ainda roda o PhotoHub "
+                        + "pelo Termux neste aparelho.",
+                14, false));
+        applyTheme(ajustes);
 
-        standaloneLoginButton = new Button(this);
-        standaloneLoginButton.setText("Entrar com Google (standalone)");
-        standaloneLoginButton.setOnClickListener(v -> startStandaloneLogin());
-        column.addView(standaloneLoginButton);
-
-        standaloneUploadButton = new Button(this);
-        standaloneUploadButton.setText("Enviar foto de teste (standalone)");
-        standaloneUploadButton.setOnClickListener(v -> pickTestFile());
-        column.addView(standaloneUploadButton);
-
-        buildServerPanel(column);
-        buildBackupSection(column);
-
+        // Mensagem de status global: visível em qualquer aba, logo
+        // acima da barra de navegação.
         statusView = text("", 15, false);
-        column.addView(statusView);
+        statusView.setTextColor(ACCENT);
+        statusView.setMaxLines(6);
+        statusView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        statusView.setPadding(dp(20), dp(8), dp(20), dp(8));
+        statusView.setBackgroundColor(BG);
+        homeLayout.addView(statusView);
 
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(column);
-        homeLayout = new LinearLayout(this);
-        homeLayout.setOrientation(LinearLayout.VERTICAL);
-        homeLayout.addView(scroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // ----- Barra de navegação inferior -----
+        LinearLayout nav = new LinearLayout(this);
+        nav.setOrientation(LinearLayout.HORIZONTAL);
+        nav.setBackground(rounded(CARD, STROKE, 0));
+        nav.setPadding(dp(8), dp(8), dp(8), dp(10));
+        String[][] tabs = {
+                {"⌂", "Início"},
+                {"🔗", "Links"},
+                {"⬇", "Recebidos"},
+                {"☁", "Backup"},
+                {"⚙", "Ajustes"},
+        };
+        for (int i = 0; i < tabs.length; i++) {
+            final int index = i;
+            Button b = new Button(this);
+            b.setText(tabs[i][0] + "\n" + tabs[i][1]);
+            b.setAllCaps(false);
+            b.setTextSize(13);
+            b.setTypeface(b.getTypeface(), android.graphics.Typeface.BOLD);
+            b.setMinHeight(dp(64));
+            b.setPadding(dp(4), dp(8), dp(4), dp(8));
+            b.setContentDescription("Aba " + tabs[i][1]);
+            b.setOnClickListener(v -> switchTab(index));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.setMargins(dp(3), 0, dp(3), 0);
+            b.setLayoutParams(lp);
+            nav.addView(b);
+            tabButtons.add(b);
+        }
+        homeLayout.addView(nav);
+        switchTab(0);
     }
-
     private void buildWeb() {
         webLayout = new LinearLayout(this);
         webLayout.setOrientation(LinearLayout.VERTICAL);
 
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setBackgroundColor(Color.WHITE);
+        bar.setBackgroundColor(BG);
         bar.setPadding(dp(8), dp(8), dp(8), dp(8));
         Button cancel = new Button(this);
         cancel.setText("✕ Cancelar");
@@ -315,6 +585,7 @@ public class MainActivity extends Activity {
             stopCapture();
             showHome("Login cancelado.");
         });
+        styleButton(cancel);
         bar.addView(cancel);
         TextView label = text("Entrar com Google", 16, true);
         label.setPadding(dp(12), dp(10), 0, 0);
@@ -358,11 +629,159 @@ public class MainActivity extends Activity {
         edit.setText(value);
         edit.setSingleLine(true);
         if (numeric) edit.setInputType(InputType.TYPE_CLASS_NUMBER);
+        styleField(edit);
         parent.addView(edit);
         return edit;
     }
 
-    private void buildServerPanel(LinearLayout column) {
+    // ---------- ajuda dos campos (botão "!" dentro da caixa, à direita) ----------
+
+    private static final String HELP_EVENTO =
+            "É o título que a pessoa vê ao abrir o link de envio.\n\n"
+            + "Se preencher: a página mostra esse nome (ex.: \"Natal em "
+            + "família\").\n"
+            + "Se deixar vazio: vira \"Envio de fotos\".\n\n"
+            + "O nome do evento não vai para o Google Fotos — ele só "
+            + "aparece lá se você repetir o mesmo nome no campo Álbum. "
+            + "Máximo de 80 caracteres.";
+    private static final String HELP_ALBUM =
+            "É o álbum do Google Fotos onde as fotos enviadas por este "
+            + "link vão parar.\n\n"
+            + "Se preencher: as fotos entram nesse álbum. Links "
+            + "diferentes com o mesmo nome de álbum mandam para o "
+            + "mesmo álbum.\n"
+            + "Se deixar vazio: sem álbum — as fotos vão direto para "
+            + "a biblioteca do Google Fotos.\n\n"
+            + "Para o álbum ter o nome do evento, repita o nome aqui. "
+            + "Máximo de 80 caracteres e não pode ser \"AUTO\".";
+    private static final String HELP_SHARE =
+            "Campo opcional: o endereço do álbum no Google Fotos, "
+            + "para a pessoa ver as fotos depois de enviar.\n\n"
+            + "Se deixar vazio: com o álbum preenchido, o botão "
+            + "\"Ver suas fotos\" entra sozinho na página da pessoa "
+            + "após o primeiro upload.\n"
+            + "Se colar a URL longa do álbum "
+            + "(photos.google.com/album/AF1Qip…): os envios caem "
+            + "nesse álbum que já existe, e o botão usa esse link.\n"
+            + "Link curto (photos.app.goo.gl) só serve para ver: ele "
+            + "não identifica o álbum e o envio pode criar outro com "
+            + "o mesmo nome.\n\n"
+            + "Para a pessoa ver sem login, compartilhe o álbum uma "
+            + "vez no Google Fotos.";
+    private static final String HELP_DIAS =
+            "Por quantos dias o link aceita envios, contando de hoje. "
+            + "De 1 a 365 dias (o padrão é 7).\n\n"
+            + "Quando o prazo acaba, o link para de aceitar fotos e "
+            + "vai para \"Links encerrados\" — dá para reativar "
+            + "depois. As fotos já enviadas não são afetadas.";
+    private static final String HELP_DIAS_EDIT =
+            "Por quantos dias o link volta a aceitar envios, contando "
+            + "de hoje. De 1 a 365 dias.\n\n"
+            + "Se deixar vazio: mantém a validade atual do link.\n"
+            + "Se preencher num link já vencido: ele volta a valer "
+            + "pelo novo prazo.";
+    private static final String HELP_GIB =
+            "O limite total de espaço que este link pode receber, "
+            + "somando todas as pessoas. De 1 a 100 GiB (o padrão "
+            + "é 5).\n\n"
+            + "Exemplo: foto de celular tem uns 2–5 MB, então 5 GiB "
+            + "aguenta mais de mil fotos. Quando o limite enche, o "
+            + "link recusa envios novos. Além disso, cada link aceita "
+            + "no máximo 3.000 arquivos e cada arquivo até 4 GiB.";
+    private static final String HELP_BACKUP_ALBUM =
+            "É o álbum do Google Fotos onde o backup deste aparelho "
+            + "vai parar.\n\n"
+            + "Se preencher: as fotos entram nesse álbum (se ele já "
+            + "existir pelo app, é reaproveitado).\n"
+            + "Se deixar vazio: sem álbum — vão direto para a sua "
+            + "biblioteca do Google Fotos.\n\n"
+            + "Não pode ser \"AUTO\".";
+    private static final String HELP_SENHA =
+            "A senha do painel do PhotoHub rodando no Termux neste "
+            + "aparelho (a mesma do http://127.0.0.1:8788, criada "
+            + "com o senha.sh). Não é a senha do Google nem a do "
+            + "Termux.\n\n"
+            + "Ela serve para o app confirmar que é você antes de "
+            + "abrir o login do Google — assim o token de login não "
+            + "é desperdiçado se a senha estiver errada. A senha não "
+            + "fica salva no app.";
+    private static final String HELP_APELIDO =
+            "Um nome seu para reconhecer este aparelho na lista de "
+            + "recebimentos (ex.: \"Celular da mãe\").\n\n"
+            + "Se preencher: o apelido aparece ao lado do nome fixo "
+            + "detectado automaticamente (ex.: \"iPhone · Safari\"), "
+            + "que não muda.\n"
+            + "Se deixar vazio: fica só o nome fixo.\n\n"
+            + "O apelido vale só neste painel; a pessoa não vê.";
+
+    /** Botão circular "!" que abre a explicação do campo. */
+    private Button helpButton(String title, String body) {
+        Button b = new Button(this);
+        b.setTag("help");
+        b.setText("!");
+        b.setAllCaps(false);
+        b.setTextSize(17);
+        b.setTypeface(b.getTypeface(), android.graphics.Typeface.BOLD);
+        b.setTextColor(ACCENT);
+        b.setBackground(rounded(CARD2, STROKE, 22));
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(0, 0, 0, 0);
+        b.setContentDescription("Ajuda: " + title);
+        b.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(body)
+                .setPositiveButton("Entendi", null)
+                .show());
+        // Sobreposto ao fundo do campo, no canto direito interno.
+        FrameLayout.LayoutParams lp =
+                new FrameLayout.LayoutParams(dp(42), dp(42));
+        lp.gravity = android.view.Gravity.END
+                | android.view.Gravity.CENTER_VERTICAL;
+        lp.setMargins(0, 0, dp(7), 0);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    /**
+     * Campo com a bolinha "!" dentro da caixa, no final (canto direito
+     * interno). O campo reserva padding direito para o texto não passar
+     * por baixo da bolinha; tocar nela abre a ajuda, tocar no resto do
+     * campo foca/edita normalmente.
+     */
+    private void addFieldWithHelp(LinearLayout parent, EditText edit,
+                                  String title, String body) {
+        edit.setTag("help-field");
+        styleField(edit);
+        FrameLayout wrap = new FrameLayout(this);
+        LinearLayout.LayoutParams wrapLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        wrapLp.setMargins(0, dp(6), 0, dp(6));
+        wrap.setLayoutParams(wrapLp);
+        edit.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        wrap.addView(edit);
+        wrap.addView(helpButton(title, body)); // por cima do campo
+        parent.addView(wrap);
+    }
+
+    private EditText fieldWithHelp(LinearLayout parent, String hint,
+                                   String value, boolean numeric,
+                                   String title, String body) {
+        EditText edit = new EditText(this);
+        edit.setHint(hint);
+        edit.setText(value);
+        edit.setSingleLine(true);
+        if (numeric) edit.setInputType(InputType.TYPE_CLASS_NUMBER);
+        addFieldWithHelp(parent, edit, title, body);
+        return edit;
+    }
+
+    private void buildServerStatus(LinearLayout column) {
         column.addView(text("Servidor PhotoHub (sem Termux)", 18, true));
         column.addView(text(
                 "Este aparelho vira o servidor: portal de convidados na porta "
@@ -377,8 +796,8 @@ public class MainActivity extends Activity {
         serverStatusView = text("", 15, false);
         column.addView(serverStatusView);
         warningView = text("", 15, true);
-        warningView.setTextColor(Color.rgb(176, 0, 32));
-        warningView.setBackgroundColor(Color.rgb(252, 232, 230));
+        warningView.setTextColor(DANGER);
+        warningView.setBackground(rounded(DANGER_BG, DANGER, 14));
         warningView.setPadding(dp(12), dp(10), dp(12), dp(10));
         warningView.setVisibility(View.GONE);
         column.addView(warningView);
@@ -399,10 +818,13 @@ public class MainActivity extends Activity {
         tunnelToggleButton.setOnClickListener(v -> toggleTunnel());
         column.addView(tunnelToggleButton);
 
+    }
+
+    private void buildLinksSection(LinearLayout column) {
         column.addView(text("Novo link de envio", 16, true));
-        linkTitleField = field(column, "Nome do evento (ex.: Natal em família; vazio = Envio de fotos)", "", false);
-        linkAlbumField = field(column, "Álbum (vazio = sem álbum; para usar o nome do evento, repita o nome)", "", false);
-        linkShareField = field(column, "Link do álbum compartilhado (opcional)", "", false);
+        linkTitleField = fieldWithHelp(column, "Nome do evento (ex.: Natal em família; vazio = Envio de fotos)", "", false, "Nome do evento", HELP_EVENTO);
+        linkAlbumField = fieldWithHelp(column, "Álbum (vazio = sem álbum; para usar o nome do evento, repita o nome)", "", false, "Álbum", HELP_ALBUM);
+        linkShareField = fieldWithHelp(column, "Link do álbum compartilhado (opcional)", "", false, "Link do álbum compartilhado", HELP_SHARE);
         linkShareField.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_VARIATION_URI);
         column.addView(text(
@@ -419,10 +841,10 @@ public class MainActivity extends Activity {
                         + "identifica o álbum e o envio pode criar outro "
                         + "com o mesmo nome.",
                 13, false));
-        linkDaysField = field(column, "Validade em dias", "7", true);
-        linkGbField = field(column, "Limite em GiB", "5", true);
+        linkDaysField = fieldWithHelp(column, "Validade em dias", "7", true, "Validade em dias", HELP_DIAS);
+        linkGbField = fieldWithHelp(column, "Limite em GiB", "5", true, "Limite em GiB", HELP_GIB);
         Button createButton = new Button(this);
-        createButton.setText("Criar link");
+        createButton.setText("+  Criar novo link");
         createButton.setOnClickListener(v -> createLink());
         column.addView(createButton);
 
@@ -443,6 +865,9 @@ public class MainActivity extends Activity {
         closedLinksLayout.setVisibility(View.GONE);
         column.addView(closedLinksLayout);
 
+    }
+
+    private void buildJobsSection(LinearLayout column) {
         column.addView(text("Recebimentos recentes", 16, true));
         jobsLayout = new LinearLayout(this);
         jobsLayout.setOrientation(LinearLayout.VERTICAL);
@@ -711,10 +1136,13 @@ public class MainActivity extends Activity {
         LinearLayout item = new LinearLayout(this);
         item.setOrientation(LinearLayout.HORIZONTAL);
         item.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        item.setPadding(0, dp(8), 0, dp(8));
-        item.setLayoutParams(new LinearLayout.LayoutParams(
+        item.setPadding(dp(16), dp(14), dp(10), dp(14));
+        item.setBackground(rounded(CARD2, STROKE, 18));
+        LinearLayout.LayoutParams itemLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        itemLp.setMargins(0, dp(6), 0, dp(6));
+        item.setLayoutParams(itemLp);
 
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
@@ -748,6 +1176,7 @@ public class MainActivity extends Activity {
                     .append(format.format(new Date(history[3] * 1000)));
         }
         TextView detail = text(summary.toString(), 14, false);
+        detail.setTextColor(MUTED);
         detail.setPadding(0, dp(2), dp(8), 0);
         texts.addView(detail);
         item.addView(texts);
@@ -760,7 +1189,7 @@ public class MainActivity extends Activity {
         menuButton.setMinimumWidth(0);
         menuButton.setPadding(dp(10), dp(6), dp(10), dp(6));
         menuButton.setLayoutParams(new LinearLayout.LayoutParams(
-                dp(52), ViewGroup.LayoutParams.WRAP_CONTENT));
+                dp(56), dp(56)));
         menuButton.setOnClickListener(v -> showLinkMenu(v, link, active));
         item.addView(menuButton);
         return item;
@@ -768,7 +1197,7 @@ public class MainActivity extends Activity {
 
     private View linkSeparator() {
         View separator = new View(this);
-        separator.setBackgroundColor(Color.rgb(221, 226, 218));
+        separator.setBackgroundColor(Color.TRANSPARENT);
         separator.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
         return separator;
@@ -783,13 +1212,16 @@ public class MainActivity extends Activity {
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(20), dp(8), dp(20), dp(8));
-        EditText titleField = field(content,
-                "Nome do evento (vazio = Envio de fotos)", link.title, false);
-        EditText albumField = field(content,
-                "Álbum (vazio = sem álbum)", link.album, false);
-        EditText shareField = field(content,
+        EditText titleField = fieldWithHelp(content,
+                "Nome do evento (vazio = Envio de fotos)", link.title, false,
+                "Nome do evento", HELP_EVENTO);
+        EditText albumField = fieldWithHelp(content,
+                "Álbum (vazio = sem álbum)", link.album, false,
+                "Álbum", HELP_ALBUM);
+        EditText shareField = fieldWithHelp(content,
                 "Link do álbum compartilhado (opcional)",
-                link.shareUrl == null ? "" : link.shareUrl, false);
+                link.shareUrl == null ? "" : link.shareUrl, false,
+                "Link do álbum compartilhado", HELP_SHARE);
         shareField.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_VARIATION_URI);
         content.addView(text(
@@ -801,11 +1233,12 @@ public class MainActivity extends Activity {
                         + "mesmo destino; o título no Google Fotos não "
                         + "muda sozinho.",
                 13, false));
-        EditText daysField = field(content,
+        EditText daysField = fieldWithHelp(content,
                 "Validade em dias a partir de hoje (vazio = manter)",
-                "", true);
-        EditText gbField = field(content, "Limite em GiB",
-                String.valueOf(Math.max(1, link.cap / HubEngine.GIB)), true);
+                "", true, "Validade em dias", HELP_DIAS_EDIT);
+        EditText gbField = fieldWithHelp(content, "Limite em GiB",
+                String.valueOf(Math.max(1, link.cap / HubEngine.GIB)), true,
+                "Limite em GiB", HELP_GIB);
         ScrollView scroll = new ScrollView(this);
         scroll.addView(content);
         new AlertDialog.Builder(this)
@@ -1012,6 +1445,9 @@ public class MainActivity extends Activity {
             status.append("\n").append(TunnelManager.reconnectNote());
         }
         serverStatusView.setText(status.toString());
+        serverStatusView.setTextColor(PortalServer.isPortalRunning() ? ACCENT : TEXT);
+        styleButton(serverToggleButton);
+        styleButton(tunnelToggleButton);
         refreshWarnings();
 
         new Thread(() -> {
@@ -1021,6 +1457,13 @@ public class MainActivity extends Activity {
                         ? "⚠️ Nenhuma conta Google conectada no standalone: toque em "
                                 + "\"Entrar com Google (standalone)\" antes de receber fotos."
                         : "Conta conectada: " + account);
+                if (autoBackupStatusView != null) {
+                    autoBackupStatusView.setText(
+                            AutoBackup.statusLine(this));
+                    boolean autoOn = AutoBackup.enabled(this);
+                    autoBackupScanButton.setEnabled(autoOn);
+                    autoBackupOffButton.setEnabled(autoOn);
+                }
                 if (backupAccountView != null) {
                     backupAccountView.setText(account.isEmpty()
                             ? "⚠️ Sem conta conectada: entre primeiro em "
@@ -1098,11 +1541,16 @@ public class MainActivity extends Activity {
                     input.setHint("Ex.: Celular da mãe");
                     input.setText(nickname != null ? nickname : "");
                     input.setSingleLine(true);
+                    LinearLayout nickContent = new LinearLayout(this);
+                    nickContent.setOrientation(LinearLayout.VERTICAL);
+                    nickContent.setPadding(dp(20), dp(8), dp(20), dp(8));
+                    addFieldWithHelp(nickContent, input,
+                            "Apelido do dispositivo", HELP_APELIDO);
                     new AlertDialog.Builder(this)
                             .setTitle("Apelido do dispositivo")
                             .setMessage("Nome fixo: " + fixedName
                                     + "\nO apelido aparece ao lado dele.")
-                            .setView(input)
+                            .setView(nickContent)
                             .setNegativeButton("Cancelar", null)
                             .setPositiveButton("Salvar", (dialog, which) -> {
                                 String value = input.getText().toString().trim();
@@ -1187,6 +1635,9 @@ public class MainActivity extends Activity {
         if (jobsLayout.getChildCount() == 0) {
             jobsLayout.addView(text("Nenhum recebimento ainda.", 15, false));
         }
+        applyTheme(linksLayout);
+        applyTheme(closedLinksLayout);
+        applyTheme(jobsLayout);
     }
 
     @Override
@@ -1194,6 +1645,7 @@ public class MainActivity extends Activity {
         super.onResume();
         handler.removeCallbacks(panelRefresh);
         handler.post(panelRefresh);
+        AutoBackup.scanSoon(this);
     }
 
     @Override
@@ -1265,8 +1717,9 @@ public class MainActivity extends Activity {
                 15, false));
         backupAccountView = text("", 15, false);
         column.addView(backupAccountView);
-        backupAlbumField = field(column,
-                "Álbum do backup (vazio = biblioteca)", "", false);
+        backupAlbumField = fieldWithHelp(column,
+                "Álbum do backup (vazio = biblioteca)", "", false,
+                "Álbum do backup", HELP_BACKUP_ALBUM);
         backupPickGalleryButton = new Button(this);
         backupPickGalleryButton.setText("Selecionar da galeria");
         backupPickGalleryButton.setOnClickListener(v -> pickBackup(true));
@@ -1316,7 +1769,99 @@ public class MainActivity extends Activity {
         column.addView(backupClearButton);
         backupStatusView = text("", 15, false);
         column.addView(backupStatusView);
+
+        column.addView(text("Backup automático (pasta vigiada)", 18, true));
+        column.addView(text(
+                "Escolha uma pasta deste aparelho (ex.: DCIM/Camera) e o "
+                        + "PhotoHub sobe foto e vídeo novo sozinho, sem "
+                        + "selecionar na mão, para o álbum acima (vazio = "
+                        + "biblioteca). Varredura a cada 15 min com o "
+                        + "serviço ligado e ao abrir o app. O que já "
+                        + "confirmou não sobe de novo e o original NUNCA "
+                        + "é apagado automaticamente.",
+                15, false));
+        autoBackupStatusView = text(AutoBackup.statusLine(this), 15, false);
+        column.addView(autoBackupStatusView);
+        autoBackupPickButton = new Button(this);
+        autoBackupPickButton.setText("Escolher pasta e ativar automático");
+        autoBackupPickButton.setOnClickListener(v -> pickAutoFolder());
+        column.addView(autoBackupPickButton);
+        autoBackupScanButton = new Button(this);
+        autoBackupScanButton.setText("Varrer pasta agora");
+        autoBackupScanButton.setOnClickListener(v -> {
+            AutoBackup.setAlbum(this,
+                    backupAlbumField.getText().toString().trim());
+            AutoBackup.scanSoon(this);
+            autoBackupStatusView.setText(
+                    "Varrendo a pasta vigiada… o status atualiza sozinho.");
+        });
+        column.addView(autoBackupScanButton);
+        autoBackupOffButton = new Button(this);
+        autoBackupOffButton.setText("Desativar backup automático");
+        autoBackupOffButton.setOnClickListener(v -> {
+            AutoBackup.setEnabled(this, false, null, null, null);
+            autoBackupStatusView.setText(AutoBackup.statusLine(this));
+            backupStatusView.setText("Backup automático desativado. "
+                    + "O registro do que já confirmou foi mantido.");
+        });
+        column.addView(autoBackupOffButton);
+        boolean autoOn = AutoBackup.enabled(this);
+        autoBackupScanButton.setEnabled(autoOn);
+        autoBackupOffButton.setEnabled(autoOn);
         renderBackup();
+    }
+
+    private void pickAutoFolder() {
+        if (!requireEmbedded()) return;
+        String album = backupAlbumField.getText().toString().trim();
+        if (album.length() > 80 || album.equalsIgnoreCase("AUTO")) {
+            backupStatusView.setText("Álbum inválido: até 80 caracteres "
+                    + "e diferente de AUTO — ou deixe vazio.");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(intent, PICK_AUTO_FOLDER);
+    }
+
+    private void handleAutoFolderPick(Intent data) {
+        Uri tree = data.getData();
+        if (tree == null) return;
+        try {
+            getContentResolver().takePersistableUriPermission(tree,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException e) {
+            backupStatusView.setText("⚠️ O Android não concedeu acesso "
+                    + "permanente a essa pasta; escolha de novo.");
+            return;
+        }
+        String name = "pasta escolhida";
+        try {
+            String docId = DocumentsContract.getTreeDocumentId(tree);
+            Uri doc = DocumentsContract
+                    .buildDocumentUriUsingTree(tree, docId);
+            try (Cursor cursor = getContentResolver().query(doc,
+                    new String[]{OpenableColumns.DISPLAY_NAME},
+                    null, null, null)) {
+                if (cursor != null && cursor.moveToFirst()
+                        && cursor.getString(0) != null) {
+                    name = cursor.getString(0);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        String album = backupAlbumField.getText().toString().trim();
+        AutoBackup.setEnabled(this, true, tree, name, album);
+        // O automático roda com o serviço ligado (e religa no boot).
+        if (!HubService.isRunning()) HubService.start(this);
+        AutoBackup.scanSoon(this);
+        autoBackupStatusView.setText(AutoBackup.statusLine(this));
+        autoBackupScanButton.setEnabled(true);
+        autoBackupOffButton.setEnabled(true);
+        backupStatusView.setText("✅ Backup automático ativado para a "
+                + "pasta " + name + ". A primeira varredura já começou; "
+                + "arquivos com menos de 1 minuto entram na próxima.");
     }
 
     private void pickBackup(boolean gallery) {
@@ -1519,6 +2064,7 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(10)));
             backupListLayout.addView(bar);
         }
+        applyTheme(backupListLayout);
         backupPickGalleryButton.setEnabled(!backupRunning);
         backupPickFilesButton.setEnabled(!backupRunning);
         backupStartButton.setEnabled(!backupRunning && waiting > 0);
@@ -2353,6 +2899,15 @@ public class MainActivity extends Activity {
                 return;
             }
             handleBackupPick(data);
+            return;
+        }
+        if (requestCode == PICK_AUTO_FOLDER) {
+            if (resultCode != RESULT_OK || data == null) {
+                backupStatusView.setText(
+                        "Escolha da pasta cancelada.");
+                return;
+            }
+            handleAutoFolderPick(data);
             return;
         }
         if (requestCode == DELETE_BACKUP) {

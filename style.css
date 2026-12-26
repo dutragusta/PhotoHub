@@ -24,3 +24,9 @@
 .link-menu[hidden]{display:none}
 .link-menu button,.link-menu a{text-align:left;background:transparent;color:#165339;border-radius:9px;padding:11px 12px;font:bold 15px system-ui;text-decoration:none}
 .link-menu button:hover,.link-menu a:hover{background:#e2eee3;color:#165339}
+
+/* Botão "!" de ajuda DENTRO da caixa de entrada, no canto direito interno */
+#create label,#login label{position:relative}
+#create input,#login input{padding-right:50px}
+.help-btn{position:absolute;right:7px;bottom:7px;z-index:1;width:34px;height:34px;padding:0;border-radius:50%;background:#e2eee3;color:#165339;border:1px solid #b9d2bd;font-size:17px;line-height:1;display:flex;align-items:center;justify-content:center}
+.help-btn:hover{background:#cfe6d2;color:#165339}
