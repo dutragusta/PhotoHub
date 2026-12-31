@@ -10,6 +10,13 @@
 # aconteceu no teste do 1.2-proto. Com cgo, o pacote net prefere o resolver
 # do sistema (getaddrinfo da bionic, que fala com o netd do Android).
 #
+# Patch local versionado (gotohp-album-share.patch, aplicado após o clone
+# da tag fixa): adiciona `album create <nome>` (cria álbum VAZIO e imprime
+# {"albumKey":"AF1Qip..."}) e `album share <albumKey>` (ShareAlbum da API
+# mobile, imprime {"shareUrl":"https://..."}), o que permite criar o álbum
+# ao criar o link de convite e gerar o link público automaticamente, sem
+# esperar o primeiro upload nem passo manual de compartilhar.
+#
 # Reprodutível: tag fixa do gotohp; Go baixado de go.dev com SHA-256 conferido
 # e NDK baixado de dl.google.com com SHA-1 conferido, se ainda não houver
 # cache em ~/workspace/android-toolchain. O binário NÃO é versionado
@@ -84,6 +91,9 @@ SRC="$(mktemp -d)"
 trap 'rm -rf "$SRC"' EXIT
 git clone --depth 1 --branch "$GOTOHHP_TAG" https://github.com/xob0t/gotohp.git "$SRC/gotohp"
 grep -q 'go:build cli' "$SRC/gotohp/main_cli.go"
+# Patch local: comandos `album create` e `album share`.
+git -C "$SRC/gotohp" apply "$(pwd)/gotohp-album-share.patch"
+grep -q 'newAlbumCommand' "$SRC/gotohp/internal/cli/cli.go"
 
 # --- compilação Android arm64 com cgo (resolver DNS do sistema) ---
 mkdir -p "$(dirname "$OUT")"

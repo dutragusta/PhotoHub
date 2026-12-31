@@ -72,7 +72,8 @@ async function dashboard(url='dashboard',args={}){
  const active=l.active&&l.expires*1000>Date.now()
  const hist=l.history||{}
  const summary=(l.album?'Álbum: '+l.album:'Sem álbum (biblioteca)')
-  +(validShareUrl(l.share_url)?' · link do álbum salvo':'')
+  +(publicShareUrl(l.share_url)?' · link público do álbum salvo':validShareUrl(l.share_url)?' · URL privada do álbum salva (convidado não vê)':'')
+  +(l.album?(l.album_state==='ready'?' · álbum pronto e compartilhado':l.album_state==='unshared'?' · álbum criado, falta colar o link público':l.album_state==='error'?' · ⚠️ álbum não criado ainda':' · criando álbum…'):'')
   +' · '+(l.files||0)+' arquivo(s) · '+(hist.confirmedFiles||0)+' confirmado(s)'
   +' · '+(hist.devices||0)+' aparelho(s) · '+fmtBytes(l.used||0)+' de '+(l.cap/2**30)+' GiB'
   +(hist.savedBytes&&hist.savedBytes!==(l.used||0)?' · '+fmtBytes(hist.savedBytes)+' salvos':'')
@@ -84,15 +85,24 @@ async function dashboard(url='dashboard',args={}){
  try{await navigator.clipboard.writeText(value);$('error').textContent='Link copiado'}catch{prompt('Copie o link',value)}
  })
  const albumAction=l.album?(validShareUrl(l.album_url)
-  ?shareAnchor(validShareUrl(l.album_url),'Abrir/compartilhar álbum','soft share-link')
-  :button('Abrir/compartilhar álbum',async()=>{$('error').textContent='O álbum "'+l.album+'" ainda não foi criado no Google Fotos: esta opção fica disponível após o primeiro upload confirmado. Depois, abra o álbum e compartilhe uma vez no Google Fotos para a pessoa ver sem login.'}))
+  ?shareAnchor(validShareUrl(l.album_url),'Abrir álbum no Google Fotos (para compartilhar)','soft share-link')
+  :button(l.album_state==='error'?'Tentar criar álbum de novo':'Álbum sendo criado…',async()=>{$('error').textContent=l.album_state==='error'
+   ?'O álbum "'+l.album+'" ainda não foi criado: '+(l.album_error||'falha na criação')+' Ele é tentado de novo ao listar, e também nasce no primeiro envio. O link continua válido.'
+   :'Criando o álbum "'+l.album+'" no Google Fotos… em alguns segundos dá para abrir e compartilhar. Depois, cole o link photos.app.goo.gl em "Colar link de compartilhamento" para o botão aparecer no convite.'}))
   :null
- const sharedAction=active&&validShareUrl(l.share_url)&&validShareUrl(l.share_url)!==validShareUrl(l.album_url)
-  ?shareAnchor(validShareUrl(l.share_url),'Ver álbum compartilhado','soft share-link'):null
- if(active)r.append(linkMenu([copy,button('Editar',async()=>startEdit(l)),albumAction,sharedAction,
+ const pasteAction=l.album?button('Colar link de compartilhamento',async()=>{
+  const value=prompt('1. Abra o álbum "'+l.album+'" no Google Fotos (menu do link → "Abrir álbum no Google Fotos (para compartilhar)").\n2. Toque em Compartilhar e crie o link.\n3. Colaborações, comentários/reações e localização podem ficar ligados. O envio recomendado é por esta página do PhotoHub, sem consumir a cota da pessoa.\n4. Copie o link photos.app.goo.gl e cole aqui:',publicShareUrl(l.share_url))
+  if(value===null)return
+  const pasteError=pasteShareUrlError(value)
+  if(pasteError){$('error').textContent=pasteError+' Nada foi salvo.';return}
+  await dashboard('edit',{id:l.id,title:l.title,album:l.album,shareUrl:value.trim(),days:null,gb:Math.max(1,Math.round((l.cap||0)/2**30))})
+ }):null
+ const sharedAction=publicShareUrl(l.share_url)
+  ?shareAnchor(publicShareUrl(l.share_url),'Ver álbum (link público)','soft share-link'):null
+ if(active)r.append(linkMenu([copy,button('Editar',async()=>startEdit(l)),albumAction,pasteAction,sharedAction,
  button('Revogar',()=>confirm('Encerrar os envios deste link? Ele vai para Links encerrados.')&&dashboard('revoke',{id:l.id}))]))
  else r.append(linkMenu([copy,button('Reativar',()=>dashboard('reactivate',{id:l.id})),
- button('Editar',async()=>startEdit(l)),albumAction,
+ button('Editar',async()=>startEdit(l)),albumAction,pasteAction,sharedAction,
  button('Excluir',()=>confirm('Excluir este link definitivamente? Os arquivos já recebidos não são apagados.')&&dashboard('delete-link',{id:l.id}))]))
  }
  if(!$('links').children.length)$('links').append(el('p','Nenhum link ativo.'))
@@ -255,13 +265,15 @@ function forgetUpload(id){storeUploads(savedUploads().filter(x=>x.id!==id))}
 const cards=new Map()
 
 const sessionCards=new Set()
-let portalShareUrl='',completionGuideOpen=false
-// Link do álbum na página da pessoa: share_url manual tem prioridade;
-// sem ele, com álbum preenchido e key conhecida, o servidor manda
-// automaticamente a URL do álbum no /info e no /status (aparece assim que
-// o primeiro upload cria o álbum, sem recarregar). O gotohp não
-// compartilha o álbum: para a pessoa ver sem login, o dono compartilha
-// uma vez no Google Fotos. Só https válida; '' quando inválido/vazio.
+let portalShareUrl='',portalAlbum='',portalAlbumState='',completionGuideOpen=false
+// Link do álbum na página da pessoa: SOMENTE link público de
+// compartilhamento (photos.app.goo.gl/<algo> ou
+// photos.google.com/share/<algo>?key=...). A URL privada
+// /album/AF1Qip... só abre para o dono logado e dá 404 para o
+// convidado (bug de 31/12/2026) — ela é filtrada aqui também, mesmo
+// se um servidor antigo a mandar. O PhotoHub compartilha o álbum
+// automaticamente (Colaborações ligado aceito pelo Gustavo em
+// 31/12/2026); colar o link público é só reserva.
 function validShareUrl(value){
  if(typeof value!=='string')return ''
  const url=value.trim()
@@ -271,8 +283,65 @@ function validShareUrl(value){
  }
  return /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:[/?#]\S*)?$/.test(url)?url:''
 }
+// '' se não for link público; o próprio link (trim) se for.
+// Parse manual (sem depender do construtor URL, igual ao
+// validShareUrl): host, caminho e query por regex.
+function parseShareUrl(value){
+ const url=validShareUrl(value)
+ if(!url)return null
+ const m=url.match(/^https:\/\/([^/?#@]+)(\/[^?#]*)?(?:\?([^#]*))?(?:#.*)?$/)
+ if(!m)return null
+ return {url,host:m[1].toLowerCase(),path:m[2]||'',query:m[3]||''}
+}
+function publicShareUrl(value){
+ const parsed=parseShareUrl(value)
+ if(!parsed)return ''
+ if(parsed.host==='photos.app.goo.gl')
+  return parsed.path.length>1&&!parsed.path.slice(1).includes('/')?parsed.url:''
+ if(parsed.host==='photos.google.com'){
+  const rest=parsed.path.replace(/^\/u\/\d+(?=\/|$)/,'')
+  const key=(parsed.query.split('&').find(q=>q.startsWith('key='))||'').slice(4)
+  return rest.startsWith('/share/')&&rest.length>7&&!rest.slice(7).includes('/')
+   &&key?parsed.url:''
+ }
+ return ''
+}
+function isPrivateAlbumUrl(value){
+ const parsed=parseShareUrl(value)
+ if(!parsed||parsed.host!=='photos.google.com')return false
+ const rest=parsed.path.replace(/^\/u\/\d+(?=\/|$)/,'')
+ return rest.startsWith('/album/')&&rest.length>7&&!rest.slice(7).includes('/')
+}
+// Validação do "Colar link de compartilhamento": null = aceito.
+function pasteShareUrlError(value){
+ const url=typeof value==='string'?value.trim():''
+ if(!url)return 'Cole o link de compartilhamento do álbum (photos.app.goo.gl/…).'
+ if(publicShareUrl(url))return null
+ if(isPrivateAlbumUrl(url))
+  return 'Esse é o endereço privado do álbum (photos.google.com/album/…): ele só abre para você logado e dá erro para o convidado. No Google Fotos, abra o álbum → Compartilhar → criar link, copie o link photos.app.goo.gl e cole aqui.'
+ return 'Esse link não parece um link público de compartilhamento do Google Fotos. Copie o link photos.app.goo.gl gerado em Compartilhar no álbum e cole aqui.'
+}
 function shareAnchor(url,label='Ver suas fotos no Google Fotos',cls='btn share-link'){
  const a=el('a',label,cls);a.href=url;a.target='_blank';a.rel='noopener';return a
+}
+// Botão do álbum na abertura do convite: só com link público.
+// Sem ele (unshared/pending/error): texto discreto, sem botão que
+// dá 404 e sem bloquear o envio — enviar é por esta página, sem
+// consumir a cota da pessoa; o álbum é só para ver.
+function renderAlbumAction(){
+ const box=$('albumAction');if(!box||!box.replaceChildren)return
+ box.replaceChildren()
+ const share=publicShareUrl(portalShareUrl)
+ if(share){
+  box.append(shareAnchor(share,'Ver álbum no Google Fotos'))
+  box.append(el('small','Envie por esta página, sem consumir sua cota.'))
+  return
+ }
+ if(!portalAlbum)return
+ if(portalAlbumState==='unshared'||portalAlbumState==='ready')
+  box.append(el('small','O álbum "'+portalAlbum+'" já existe. Envie por esta página, sem consumir sua cota. O link para ver as fotos aparece aqui quando o responsável compartilhar o álbum.'))
+ else if(portalAlbumState==='pending'||portalAlbumState==='error')
+  box.append(el('small','Envie por esta página, sem consumir sua cota. O link para ver o álbum aparece aqui quando ele for criado e compartilhado pelo responsável.'))
 }
 function finalKind(st){
  if(['confirmado','cópia','duplicado'].includes(st.state))return 'done'
@@ -356,7 +425,7 @@ function updateCompletion(){
  box.append(el('p',summary))
  if(s.pending)box.append(el('p',s.pending+' arquivo(s) ainda enviando ou salvando…'))
  if(s.problems)box.append(el('p','⚠️ '+s.problems+' arquivo(s) ainda não confirmado(s) — não apague esses do celular ainda.'))
- const share=validShareUrl(portalShareUrl)
+ const share=publicShareUrl(portalShareUrl)
  if(s.confirmed&&share)box.append(shareAnchor(share))
  if(s.confirmed){
  const guide=el('div','','delete-guide');guide.hidden=!completionGuideOpen
@@ -498,7 +567,9 @@ async function confirmSaved(card){
  await sleep(3000);continue
  }
  if(st.size)card.size=st.size
- if(st.shareUrl&&st.shareUrl!==portalShareUrl){portalShareUrl=st.shareUrl;updateCompletion()}
+ const stShare=st.albumShareUrl||st.shareUrl
+ if(stShare&&stShare!==portalShareUrl){portalShareUrl=stShare;renderAlbumAction();updateCompletion()}
+ if(st.albumState&&st.albumState!==portalAlbumState){portalAlbumState=st.albumState;renderAlbumAction()}
  const done=finalMessage(st)
  if(done){
  card.done=finalKind(st)==='done';card.problem=!card.done
@@ -568,7 +639,9 @@ async function upload(f,chunk,card){
  if(previous&&previous!==card){sessionCards.delete(previous);releaseCard(previous);if(previous.row.remove)previous.row.remove()}
  cards.set(duplicate.id,card)
  rememberUpload({id:duplicate.id,name:f.name,size:f.size,ts:Date.now(),state:'confirmado',thumb:card.thumbData||undefined})
- if(duplicate.shareUrl)portalShareUrl=duplicate.shareUrl
+ if(duplicate.albumShareUrl||duplicate.shareUrl)portalShareUrl=duplicate.albumShareUrl||duplicate.shareUrl
+ if(duplicate.albumState)portalAlbumState=duplicate.albumState
+ renderAlbumAction()
  card.done=true;card.problem=false;card.rate=0;bar.value=f.size
  status.textContent='✅ Já estava salvo — pode apagar do celular'
  card.cancel.hidden=true;renderSessionSpeed();updateCompletion();return
@@ -676,7 +749,7 @@ function restoreUploads(){
 const FIELD_HELP={
  evento:['Nome do evento','É o título que a pessoa vê ao abrir o link de envio.\n\nSe preencher: a página mostra esse nome (ex.: "Natal em família").\nSe deixar vazio: vira "Envio de fotos".\n\nO nome do evento não vai para o Google Fotos — ele só aparece lá se você repetir o mesmo nome no campo Álbum. Máximo de 80 caracteres.'],
  album:['Álbum','É o álbum do Google Fotos onde as fotos enviadas por este link vão parar.\n\nSe preencher: as fotos entram nesse álbum. Links diferentes com o mesmo nome de álbum mandam para o mesmo álbum.\nSe deixar vazio: sem álbum — as fotos vão direto para a biblioteca do Google Fotos.\n\nPara o álbum ter o nome do evento, repita o nome aqui. Máximo de 80 caracteres e não pode ser "AUTO".'],
- share:['Link do álbum compartilhado','Campo opcional: o endereço do álbum no Google Fotos, para a pessoa ver as fotos depois de enviar.\n\nSe deixar vazio: com o álbum preenchido, o botão "Ver suas fotos" entra sozinho na página da pessoa após o primeiro upload.\nSe colar a URL longa do álbum (photos.google.com/album/AF1Qip…): os envios caem nesse álbum que já existe, e o botão usa esse link.\nLink curto (photos.app.goo.gl) só serve para ver: ele não identifica o álbum e o envio pode criar outro com o mesmo nome.\n\nPara a pessoa ver sem login, compartilhe o álbum uma vez no Google Fotos.'],
+ share:['Link do álbum compartilhado','Campo opcional: o link PÚBLICO do álbum compartilhado (photos.app.goo.gl/…), para a pessoa ver as fotos sem login.\n\nSe deixar vazio: com o álbum preenchido, o PhotoHub cria e compartilha o álbum automaticamente ao criar o link, e o botão "Ver álbum" entra na página da pessoa sem passo manual. Colaborações, comentários/reações e localização nascem ligados. Se o compartilhamento automático falhar, compartilhe uma vez no Google Fotos e cole o link público aqui (menu do link → "Colar link de compartilhamento").\nURL longa (photos.google.com/album/AF1Qip…) é o endereço PRIVADO do álbum: ela só serve aqui para apontar um álbum que já existe (os envios caem nele); ela nunca vai para o convidado, porque sem login ela dá erro.\nLink curto (photos.app.goo.gl) só serve para ver: ele não identifica o álbum — cole-o depois que o álbum deste link já existir, senão o envio pode criar outro com o mesmo nome.'],
  dias:['Dias','Por quantos dias o link aceita envios, contando de hoje. De 1 a 365 dias (o padrão é 7).\n\nNa edição, deixar vazio mantém a validade atual; preencher num link já vencido faz ele voltar a valer pelo novo prazo. Quando o prazo acaba, o link vai para "Links encerrados" e dá para reativar. As fotos já enviadas não são afetadas.'],
  gib:['GiB','O limite total de espaço que este link pode receber, somando todas as pessoas. De 1 a 100 GiB (o padrão é 5).\n\nExemplo: foto de celular tem uns 2–5 MB, então 5 GiB aguenta mais de mil fotos. Quando o limite enche, o link recusa envios novos. Além disso, cada link aceita no máximo 3.000 arquivos e cada arquivo até 4 GiB.'],
  senha:['Senha','A senha do painel do PhotoHub (criada com o senha.sh). Não é a senha do Google nem a do Termux.\n\nEla libera este painel de administração neste aparelho.']
@@ -711,12 +784,13 @@ if(admin){
  setInterval(()=>{if(key&&!document.hidden&&!linkMenuOpen)dashboard().catch(error)},10000)
 }else{
  $('mode').textContent='Envio de arquivos'
- api('info').then(({title,album,shareUrl,chunk})=>{
- portalShareUrl=shareUrl||''
- $('portal').hidden=false;$('event').textContent=title
+ api('info').then(({title,album,shareUrl,albumShareUrl,albumState,chunk})=>{
+ portalShareUrl=albumShareUrl||shareUrl||'';portalAlbum=album||'';portalAlbumState=albumState||''
+ renderAlbumAction()
+ $('portal').hidden=false;$('event').textContent=album||title
  $('album').textContent=album?'As fotos vão para o álbum “'+album+'” no Google Fotos.':'As fotos vão para a biblioteca do Google Fotos do responsável.'
- const tip=$('liveTip')
- if(tip&&/iPhone|iPad/.test(globalThis.navigator?.userAgent||''))tip.hidden=false
+ const helpToggle=$('helpToggle'),helpBox=$('helpBox')
+ if(helpToggle&&helpBox)helpToggle.onclick=()=>{helpBox.hidden=!helpBox.hidden;helpToggle.setAttribute('aria-expanded',String(!helpBox.hidden))}
  for(const id of ['gallery','files']){
  const input=$(id)
  if(input)input.onchange=e=>{enqueue(e.target.files,chunk);e.target.value=''}

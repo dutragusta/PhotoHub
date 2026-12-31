@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,name TEXT,nickname TEXT D
 CREATE TABLE IF NOT EXISTS albums(name TEXT PRIMARY KEY,album_key TEXT,created INTEGER);`)
 const run=(q,...a)=>db.prepare(q).run(...a),one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a)
 let albumColumnNew=false
-for(const [table,col] of [['links','album'],['links','share_url'],['jobs','mediakey'],['jobs','device_id'],['jobs','device_name']])
+for(const [table,col] of [['links','album'],['links','share_url'],['jobs','mediakey'],['jobs','device_id'],['jobs','device_name'],['albums','last_error'],['albums','last_attempt']])
  if(!all(`PRAGMA table_info(${table})`).some(c=>c.name===col)){db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} TEXT`);if(col==='album')albumColumnNew=true}
 // Só na migração antiga (coluna recém-criada) o álbum herdava o título.
 // Hoje álbum vazio significa "sem álbum" (biblioteca), então não preencher.
@@ -53,7 +53,7 @@ const albumNorm=name=>String(name||'').trim().replace(/\s+/g,' ').toLowerCase()
 const albumKeyFor=name=>one('SELECT album_key FROM albums WHERE name=?',albumNorm(name))?.album_key||null
 function saveAlbumKey(name,key){
  if(name&&typeof key==='string'&&key.startsWith('AF1Qip'))
- run('INSERT INTO albums(name,album_key,created) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET album_key=excluded.album_key',albumNorm(name),key,now())
+ run("INSERT INTO albums(name,album_key,created,last_error) VALUES(?,?,?,'') ON CONFLICT(name) DO UPDATE SET album_key=excluded.album_key,last_error=''",albumNorm(name),key,now())
 }
 // A URL longa da página do álbum traz a album key no caminho
 // (photos.google.com/album/AF1Qip... ou /share/AF1Qip...?key=...).
@@ -69,14 +69,47 @@ function extractAlbumKey(shareUrl){
  const m=parsed.pathname.match(/\/(?:album|share)\/(AF1Qip[A-Za-z0-9_-]+)/)
  return m?m[1]:null
 }
+// Classificação da URL do álbum (31/12/2026): só link PÚBLICO de
+// compartilhamento vai para o convidado — photos.app.goo.gl/<algo> ou
+// photos.google.com/share/<algo> com key=. A URL /album/AF1Qip... é
+// PRIVADA (só abre para o dono logado; convidado sem login recebe
+// 404) e nunca entra na página do convite: serve para o dono abrir/
+// compartilhar e para apontar um álbum existente.
+function isPublicShareUrl(value){
+ if(typeof value!=='string')return false
+ const url=value.trim()
+ if(!url||url.length>500||/\s/.test(url))return false
+ let parsed
+ try{parsed=new URL(url)}catch{return false}
+ if(parsed.protocol!=='https:'||parsed.username||parsed.password)return false
+ if(parsed.hostname==='photos.app.goo.gl')
+  return parsed.pathname.length>1&&!parsed.pathname.slice(1).includes('/')
+ if(parsed.hostname==='photos.google.com'){
+  const rest=parsed.pathname.replace(/^\/u\/\d+(?=\/|$)/,'')
+  return rest.startsWith('/share/')&&rest.length>7&&!rest.slice(7).includes('/')
+   &&!!parsed.searchParams.get('key')
+ }
+ return false
+}
+function isPrivateAlbumUrl(value){
+ if(typeof value!=='string')return false
+ let parsed
+ try{parsed=new URL(value.trim())}catch{return false}
+ if(parsed.protocol!=='https:'||parsed.hostname!=='photos.google.com')return false
+ const rest=parsed.pathname.replace(/^\/u\/\d+(?=\/|$)/,'')
+ return rest.startsWith('/album/')&&rest.length>7&&!rest.slice(7).includes('/')
+}
+// Aviso informativo ao salvar share_url (não bloqueia). Chamar DEPOIS
+// de mapear a key, para saber se o álbum já é conhecido.
 function shareWarning(album,shareUrl){
- if(!album||!shareUrl||extractAlbumKey(shareUrl))return ''
- let host=''
- try{host=new URL(shareUrl).hostname}catch{}
- const fluxo='Fluxo certo: deixe o PhotoHub criar o álbum no primeiro upload, compartilhe ESSE álbum no Google Fotos e cole o link aqui editando o link — ou cole a URL longa da página do álbum (photos.google.com/album/AF1Qip...), que identifica o álbum existente.'
- return host==='photos.app.goo.gl'
-  ?'⚠️ Esse link curto do álbum não traz a identificação do álbum, então os uploads podem criar OUTRO álbum com o mesmo nome e o compartilhado ficar vazio. '+fluxo
-  :'⚠️ Não encontrei a identificação do álbum (AF1Qip...) nesse link, então os uploads podem criar OUTRO álbum com o mesmo nome. '+fluxo
+ if(!shareUrl)return ''
+ if(isPublicShareUrl(shareUrl)){
+  if(!album||extractAlbumKey(shareUrl)||albumKeyFor(album))return ''
+  return '⚠️ Esse link público do álbum não traz a identificação do álbum (AF1Qip...), então, se ele for de um álbum que o PhotoHub ainda não conhece, os envios podem criar OUTRO álbum com o mesmo nome e o compartilhado ficar vazio. Fluxo certo: deixe o PhotoHub criar o álbum ao criar o link, compartilhe ESSE álbum no Google Fotos (só Colaborações desativado; comentários e localização podem ficar ligados) e cole o link photos.app.goo.gl em “Colar link de compartilhamento” no menu do link.'
+ }
+ if(isPrivateAlbumUrl(shareUrl))
+  return 'ℹ️ URL privada do álbum guardada'+(album&&extractAlbumKey(shareUrl)?': os envios caem nesse álbum existente':'')+'. Ela só abre para você logado, então NÃO vai para o convidado (daria erro sem login) e o botão de ver o álbum ainda não aparece no convite. Para ele aparecer: abra o álbum no Google Fotos → Compartilhar → criar link, desative só Colaborações (comentários e localização podem ficar ligados), copie o link photos.app.goo.gl e cole em “Colar link de compartilhamento” no menu do link.'
+ return '⚠️ Esse endereço não é um link público de compartilhamento do Google Fotos (photos.app.goo.gl/… ou photos.google.com/share/…?key=…), então ele não vai para o convidado e o botão de ver o álbum não aparece no convite. Compartilhe o álbum no Google Fotos (só Colaborações desativado) e cole o link photos.app.goo.gl em “Colar link de compartilhamento” no menu do link.'
 }
 // Ao salvar share_url com álbum nomeado: se a URL traz a key, grava o
 // mapeamento nome→key para os próximos uploads irem para esse álbum.
@@ -86,21 +119,24 @@ function applyShareMapping(album,shareUrl){
  if(album&&key)saveAlbumKey(album,key)
  return shareWarning(album,shareUrl)
 }
-// Link automático do álbum: com álbum preenchido e key conhecida (criada
-// pelo PhotoHub no primeiro upload ou mapeada via URL longa colada), a
-// página da pessoa mostra o álbum sem precisar colar share_url manual.
-// share_url manual tem prioridade; álbum vazio = nenhum link automático.
-// Verdade sobre compartilhamento: o gotohp não compartilha álbum (só cria
-// e adiciona itens); o link abre o álbum, mas para a pessoa ver sem login
-// o dono compartilha o álbum uma vez no Google Fotos.
+// URL PRIVADA automática do álbum (photos.google.com/album/<key>): só
+// para o dono abrir/compartilhar — nunca vai para o convidado (404 sem
+// login). O gotohp não compartilha álbum (só cria e adiciona itens).
 function albumUrlFor(album){
  if(!album)return ''
  const key=albumKeyFor(album)
  return key?'https://photos.google.com/album/'+key:''
 }
+// Link do álbum seguro para o CONVIDADO: somente o link público colado
+// manualmente. Sem ele, '' (a página mostra texto discreto, sem botão
+// que dá 404).
 function effectiveShareUrl(link){
- if(link.share_url)return link.share_url
+ return isPublicShareUrl(link.share_url)?link.share_url.trim():''
+}
+// URL para o dono abrir o álbum e compartilhar (privada).
+function ownerAlbumUrl(link){
  return albumUrlFor(link.album)
+  ||(isPrivateAlbumUrl(link.share_url)||isPublicShareUrl(link.share_url)?link.share_url.trim():'')
 }
 // Aviso informativo (não bloqueia): nome de álbum já usado por outro link
 // ou já mapeado significa MESMO álbum de destino, reutilizado pela key.
@@ -216,7 +252,7 @@ function cliRun(args,input='',timeout=120000){
  child.stdout.on('data',d=>{out+=d;if(out.length>1048576)child.kill('SIGTERM')})
  child.stderr.on('data',d=>{err+=d;if(err.length>1048576)child.kill('SIGTERM')})
  child.on('error',e=>{clearTimeout(timer);reject(e)})
- child.on('close',code=>{clearTimeout(timer);code===0?resolve(out):reject(Object.assign(Error('cli '+code),{code}))})
+ child.on('close',code=>{clearTimeout(timer);code===0?resolve(out):reject(Object.assign(Error('cli '+code),{code,stderr:err,stdout:out}))})
  child.stdin.end(input)
  })
 }
@@ -226,6 +262,62 @@ if(env.PH_BACKUP==='1'){
  if(!/threads/.test(r.stdout+r.stderr))throw Error()
  enabled=true
  }catch{console.error('CLI incompatível ou ausente. Fila pausada.')}
+}
+// Criação antecipada do álbum: ao criar/editar o link (force) ou ao
+// listar/abrir link antigo com álbum sem key, cria o álbum VAZIO via
+// `gotohp album create <nome>` (patch local) em segundo plano, para o
+// convite já mostrar o botão do álbum. Idempotente: key existente nunca
+// recria, uma tentativa por álbum por vez, falha recente bloqueia nova
+// tentativa automática por 180 s. O gotohp NÃO compartilha o álbum.
+const albumInFlight=new Map()
+const albumRow=album=>one('SELECT * FROM albums WHERE name=?',albumNorm(album))
+function recordAlbumAttempt(album,error){
+ run('INSERT INTO albums(name,album_key,created,last_error,last_attempt) VALUES(?,NULL,?,?,?) ON CONFLICT(name) DO UPDATE SET last_error=excluded.last_error,last_attempt=excluded.last_attempt',albumNorm(album),now(),String(error||'').slice(0,240),now())
+}
+function clearAlbumKey(album){
+ // Mantém a linha com last_attempt=agora: a criação antecipada não
+ // recria álbum vazio em paralelo com o retry de upload pelo nome.
+ run("INSERT INTO albums(name,album_key,created,last_error,last_attempt) VALUES(?,NULL,?,'',?) ON CONFLICT(name) DO UPDATE SET album_key=NULL,last_error='',last_attempt=excluded.last_attempt",albumNorm(album),now(),now())
+}
+// none (sem álbum) | pending (criando) | error (falhou) | unshared
+// (álbum criado, ainda sem link público — convidado não vê botão) |
+// ready (álbum criado E link público disponível). Link antigo com URL
+// privada salva cai em unshared automaticamente.
+function albumStateFor(link){
+ if(!link?.album)return 'none'
+ if(albumKeyFor(link.album))return effectiveShareUrl(link)?'ready':'unshared'
+ if(albumInFlight.has(albumNorm(link.album)))return 'pending'
+ return albumRow(link.album)?.last_error?'error':'pending'
+}
+const albumErrorFor=link=>albumStateFor(link)==='error'?(albumRow(link.album)?.last_error||''):''
+function ensureAlbum(album,force=false){
+ album=String(album||'').trim()
+ if(!album)return Promise.resolve(null)
+ const existing=albumKeyFor(album)
+ if(existing)return Promise.resolve(existing)
+ const norm=albumNorm(album)
+ if(albumInFlight.has(norm))return albumInFlight.get(norm)
+ const last=Number(albumRow(album)?.last_attempt||0)
+ if(!force&&last&&now()-last<180)return Promise.resolve(null)
+ const promise=(async()=>{
+  try{
+   const out=await cliRun(['album','create',album],'',90000)
+   const m=String(out).match(/"albumKey"\s*:\s*"(AF1Qip[A-Za-z0-9_-]+)"/)
+   if(!m)throw Error('sem album key')
+   saveAlbumKey(album,m[1]);recordAlbumAttempt(album,'')
+   return m[1]
+  }catch(e){
+   const text=String(e.stderr||e.stdout||e.message||'').toLowerCase()
+   recordAlbumAttempt(album,/no account is selected|no credentials/.test(text)
+    ?'Nenhuma conta Google conectada.'
+    :/unknown command|unknown flag/.test(text)
+     ?'O gotohp ainda não sabe criar álbum antecipado; o álbum nasce no primeiro envio.'
+     :'Não foi possível criar o álbum no Google Fotos. O link continua válido para enviar fotos.')
+   return null
+  }finally{albumInFlight.delete(norm)}
+ })()
+ albumInFlight.set(norm,promise)
+ return promise
 }
 function parseSummary(out){
  const text=String(out||'')
@@ -302,7 +394,8 @@ async function work(){
  const hasPair=batch.some(j=>pairable(j.name)&&batch.some(o=>o.id!==j.id&&o.link===j.link&&stemOf(o.name)===stemOf(j.name)&&pairVideo.has(extOf(o.name))!==pairVideo.has(extOf(j.name))))
  // --album com NOME sempre cria álbum novo no gotohp; reutilizar exige a
  // album key (AF1Qip...) devolvida no JSON da primeira vez.
- const storedKey=album?albumKeyFor(album):null
+ let storedKey=album?albumKeyFor(album):null
+ if(album&&!storedKey)storedKey=await ensureAlbum(album,false)
  const runCli=async albumArg=>{
  const args=['upload',...paths,'--threads',String(threads),'--no-tui',
  ...(albumArg?['--album',albumArg]:[]),...(hasPair?['--pair-live-photos']:[])]
@@ -312,10 +405,13 @@ async function work(){
  return {summary:parseSummary(stdout),cliError}
  }
  let {summary,cliError}=await runCli(album?storedKey||album:null)
- if(album&&storedKey&&(cliError||summary?.album?.error)){
+ if(album&&storedKey&&summary?.album?.error){
  // Key pode apontar para álbum apagado no Google: limpa e tenta uma vez
- // pelo nome, que cria um álbum novo e devolve a key nova.
- run('DELETE FROM albums WHERE name=?',albumNorm(album))
+ // pelo nome, que cria um álbum novo e devolve a key nova. Erro de CLI
+ // sem erro de álbum NÃO entra aqui: com o álbum criado na criação do
+ // link, retry pelo nome duplicaria o álbum a cada falha transitória;
+ // a fila tenta de novo com a mesma key.
+ clearAlbumKey(album)
  ;({summary,cliError}=await runCli(album))
  }
  if(!summary){
@@ -423,6 +519,7 @@ function serve(privatePort,port){
  const dupNotice=duplicateAlbumNotice(album)
  run('INSERT INTO links(id,title,album,share_url,expires,cap) VALUES(?,?,?,?,?,?)',token(),title,album,shareUrl,now()+86400*b.days,b.gb*GiB)
  notice=joinNotices(dupNotice,applyShareMapping(album,shareUrl))
+ void ensureAlbum(album,true)
  }else if(u==='/edit'){
  // Editar link já criado sem trocar o token: quem já tem o link continua
  // usando. Jobs antigos ficam; álbum novo vale para uploads futuros.
@@ -442,6 +539,7 @@ function serve(privatePort,port){
  run('UPDATE links SET title=?,album=?,share_url=?,expires=?,cap=? WHERE id=?',
   title,album,shareUrl,keepDays?existing.expires:now()+86400*b.days,b.gb*GiB,b.id)
  notice=joinNotices(dupNotice,renameNotice,applyShareMapping(album,shareUrl))
+ void ensureAlbum(album,true)
  }else if(u==='/revoke')run('UPDATE links SET active=0 WHERE id=?',b.id)
  else if(u==='/reactivate'){
  const l=one('SELECT * FROM links WHERE id=?',b.id);check(l,404,'Link inexistente')
@@ -473,9 +571,11 @@ function serve(privatePort,port){
  }catch{}
  return send({ok:true,account})
  }else check(u==='/dashboard',404)
- return send({enabled,notice,base:env.PH_URL||'http://127.0.0.1:'+front,links:all(`SELECT links.*,'' AS album_url,(SELECT count(*) FROM jobs WHERE jobs.link=links.id AND jobs.state NOT IN ('expirado','duplicado','cópia')) files,(SELECT coalesce(sum(size),0) FROM jobs WHERE jobs.link=links.id AND jobs.state NOT IN ('expirado','duplicado','cópia')) used FROM links ORDER BY rowid DESC`).map(l=>({...l,album_url:albumUrlFor(l.album),history:linkHistory(l.id)})),jobs:all('SELECT id,name,size,off,state,tries,note,link,mediakey,device_id,device_name FROM jobs ORDER BY rowid DESC LIMIT 200 OFFSET ?',Math.max(0,Number(b.page)||0)*200),devices:all('SELECT * FROM devices'),counts:all('SELECT state,count(*) n FROM jobs GROUP BY state')})
+ const dashLinks=all(`SELECT links.*,'' AS album_url,(SELECT count(*) FROM jobs WHERE jobs.link=links.id AND jobs.state NOT IN ('expirado','duplicado','cópia')) files,(SELECT coalesce(sum(size),0) FROM jobs WHERE jobs.link=links.id AND jobs.state NOT IN ('expirado','duplicado','cópia')) used FROM links ORDER BY rowid DESC`)
+ for(const l of dashLinks)if(l.active&&l.expires>now())void ensureAlbum(l.album,false)
+ return send({enabled,notice,base:env.PH_URL||'http://127.0.0.1:'+front,links:dashLinks.map(l=>({...l,album_url:ownerAlbumUrl(l),album_share_url:effectiveShareUrl(l),album_state:albumStateFor(l),album_error:albumErrorFor(l),history:linkHistory(l.id)})),jobs:all('SELECT id,name,size,off,state,tries,note,link,mediakey,device_id,device_name FROM jobs ORDER BY rowid DESC LIMIT 200 OFFSET ?',Math.max(0,Number(b.page)||0)*200),devices:all('SELECT * FROM devices'),counts:all('SELECT state,count(*) n FROM jobs GROUP BY state')})
  }
- if(u==='/info')return send({title:link.title,album:link.album||'',shareUrl:effectiveShareUrl(link),chunk})
+ if(u==='/info'){void ensureAlbum(link.album,false);return send({title:link.title,album:link.album||'',shareUrl:effectiveShareUrl(link),albumShareUrl:effectiveShareUrl(link),albumState:albumStateFor(link),chunk})}
  if(u==='/check'||u==='/start'){
  const ext=extOf(b.name)
  check(typeof b.name==='string'&&b.name.length<=240&&media.has(ext)&&Number.isSafeInteger(b.size)&&b.size>=12&&b.size<=4*GiB,400,'Formato ou tamanho inválido')
@@ -494,7 +594,7 @@ function serve(privatePort,port){
  const [deviceId,deviceName]=registerDevice(b)
  const id=token()+'.'+ext
  run("INSERT INTO jobs(id,link,name,size,off,state,updated,digest,note,device_id,device_name) VALUES(?,?,?,?,?,'duplicado',?,NULL,?,?,?)",id,link.id,b.name,b.size,b.size,now(),proof.id,deviceId,deviceName)
- return send({duplicate:true,id,state:'duplicado',album:link.album||'',shareUrl:effectiveShareUrl(link)})
+ return send({duplicate:true,id,state:'duplicado',album:link.album||'',shareUrl:effectiveShareUrl(link),albumShareUrl:effectiveShareUrl(link),albumState:albumStateFor(link)})
  }
  const usage=one("SELECT count(*) n,coalesce(sum(size),0) total FROM jobs WHERE link=? AND state NOT IN ('expirado','duplicado','cópia')",link.id)
  const stat=fs.statfsSync(root)
@@ -527,7 +627,7 @@ function serve(privatePort,port){
  const fresh=job(j.id)
  if(fresh.off===fresh.size&&fresh.state==='recebendo')await finish(fresh)
  const current=job(j.id)
- return send({off:current.off,size:current.size,expired:current.state==='expirado',state:current.state,name:current.name,note:current.note,album:link.album||'',shareUrl:effectiveShareUrl(link)})
+ return send({off:current.off,size:current.size,expired:current.state==='expirado',state:current.state,name:current.name,note:current.note,album:link.album||'',shareUrl:effectiveShareUrl(link),albumShareUrl:effectiveShareUrl(link),albumState:albumStateFor(link)})
  }catch(e){if(!e.status&&!(e instanceof SyntaxError))console.error(e.code||e.name)
  send({error:e.status?e.message:'Falha ao processar solicitação'},e.status||(e instanceof SyntaxError?400:500))}
  })

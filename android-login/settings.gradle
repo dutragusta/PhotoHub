@@ -1,0 +1,24 @@
+// PhotoHub — módulo único (o app em android-login/).
+// Material 3 Expressive real exige a biblioteca Material Components +
+// dependências AndroidX com merge de recursos/manifest: Gradle é a rota
+// suportada (merge manual de AARs seria frágil e não reprodutível).
+pluginManagement {
+    repositories {
+        // Repositório local opcional (ambientes sem acesso direto ao
+        // Google Maven): se existir, é consultado primeiro.
+        def localMaven = new File(rootDir, '../../../android-toolchain/local-maven')
+        if (localMaven.isDirectory()) { maven { url = localMaven.toURI() } }
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositories {
+        def localMaven = new File(rootDir, '../../../android-toolchain/local-maven')
+        if (localMaven.isDirectory()) { maven { url = localMaven.toURI() } }
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = 'PhotoHub'

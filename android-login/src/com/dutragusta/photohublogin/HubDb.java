@@ -18,7 +18,7 @@ import java.util.List;
  * Todos os métodos são sincronizados: portal, fila e UI compartilham a
  * mesma instância.
  */
-final class HubDb extends SQLiteOpenHelper {
+final class HubDb extends SQLiteOpenHelper implements AlbumEnsure.Store {
 
     static final class Link {
         String id, title, album, shareUrl;
@@ -64,7 +64,8 @@ final class HubDb extends SQLiteOpenHelper {
         // Nome normalizado do álbum -> album key do Google Fotos. O gotohp
         // com --album <nome> sempre cria álbum novo; reutilizar exige a key.
         db.execSQL("CREATE TABLE IF NOT EXISTS albums(name TEXT PRIMARY KEY,"
-                + "album_key TEXT,created INTEGER)");
+                + "album_key TEXT,created INTEGER,last_error TEXT,"
+                + "last_attempt INTEGER)");
     }
 
     @Override
@@ -86,6 +87,17 @@ final class HubDb extends SQLiteOpenHelper {
         addColumnIfMissing(db, "jobs", "mediakey");
         addColumnIfMissing(db, "jobs", "device_id");
         addColumnIfMissing(db, "jobs", "device_name");
+        // Criação antecipada do álbum: última falha/tentativa por álbum
+        // (estado pending/error da API admin + backoff anti-martelada).
+        addColumnIfMissing(db, "albums", "last_error");
+        addColumnIfMissing(db, "albums", "last_attempt", "INTEGER");
+        // Compartilhamento automático: ShareURL gerada pelo gotohp,
+        // se os interruptores já foram conferidos no aparelho, e a
+        // última tentativa/erro do share (backoff anti-martelada).
+        addColumnIfMissing(db, "albums", "share_url");
+        addColumnIfMissing(db, "albums", "share_verified", "INTEGER");
+        addColumnIfMissing(db, "albums", "share_attempt", "INTEGER");
+        addColumnIfMissing(db, "albums", "share_error");
         // Só na migração antiga o álbum herdava o título; hoje álbum vazio
         // significa "sem álbum" (biblioteca) e não deve ser preenchido.
         if (albumColumnNew) {
@@ -97,12 +109,17 @@ final class HubDb extends SQLiteOpenHelper {
 
     /** Retorna true se a coluna foi criada agora (migração antiga). */
     private boolean addColumnIfMissing(SQLiteDatabase db, String table, String column) {
+        return addColumnIfMissing(db, table, column, "TEXT");
+    }
+
+    private boolean addColumnIfMissing(SQLiteDatabase db, String table,
+                                       String column, String type) {
         try (Cursor c = db.rawQuery("PRAGMA table_info(" + table + ")", null)) {
             while (c.moveToNext()) {
                 if (column.equals(c.getString(1))) return false;
             }
         }
-        db.execSQL("ALTER TABLE " + table + " ADD COLUMN " + column + " TEXT");
+        db.execSQL("ALTER TABLE " + table + " ADD COLUMN " + column + " " + type);
         return true;
     }
 
@@ -173,34 +190,56 @@ final class HubDb extends SQLiteOpenHelper {
     }
 
     /**
-     * Aviso quando o share_url não identifica o álbum: sem a key, o
-     * upload pode criar outro álbum com o mesmo nome. "" = tudo certo.
+     * Aviso informativo ao salvar o share_url (não bloqueia). Chamar
+     * DEPOIS de applyShareMapping, para saber se a key já é conhecida.
+     * Regras (31/12/2026): só link PÚBLICO (photos.app.goo.gl ou
+     * /share/...?key=) vai para o convidado; URL /album/ é privada,
+     * serve só para apontar o álbum existente e nunca vira botão do
+     * convite (daria 404 sem login).
      */
-    static String shareUrlWarning(String album, String shareUrl) {
-        if (album == null || album.trim().isEmpty()
-                || shareUrl == null || shareUrl.isEmpty()
-                || extractAlbumKey(shareUrl) != null) {
-            return "";
+    synchronized String shareUrlNotice(String album, String shareUrl) {
+        if (shareUrl == null || shareUrl.isEmpty()) return "";
+        boolean hasAlbum = album != null && !album.trim().isEmpty();
+        if (AlbumEnsure.isPublicShareUrl(shareUrl)) {
+            // Público + key identificada (ex.: /share/AF1Qip...?key=)
+            // ou álbum já conhecido do PhotoHub: fluxo certo, sem aviso.
+            if (!hasAlbum || extractAlbumKey(shareUrl) != null
+                    || albumKeyFor(album) != null) {
+                return "";
+            }
+            return "⚠️ Esse link público do álbum não traz a "
+                    + "identificação do álbum (AF1Qip...), então, se ele "
+                    + "for de um álbum que o PhotoHub ainda não conhece, "
+                    + "os envios podem criar OUTRO álbum com o mesmo nome "
+                    + "e o compartilhado ficar vazio. Fluxo certo: deixe "
+                    + "o PhotoHub criar o álbum ao criar o link, "
+                    + "compartilhe ESSE álbum no Google Fotos e cole o link "
+                    + "photos.app.goo.gl em “Colar link de "
+                    + "compartilhamento” no menu do link.";
         }
-        String host = "";
-        try {
-            host = new URI(shareUrl).getHost();
-        } catch (Exception ignored) {
+        if (AlbumEnsure.isPrivateAlbumUrl(shareUrl)) {
+            return "ℹ️ URL privada do álbum guardada"
+                    + (hasAlbum && extractAlbumKey(shareUrl) != null
+                            ? ": os envios caem nesse álbum existente"
+                            : "")
+                    + ". Ela só abre para você logado, então NÃO vai "
+                    + "para o convidado (daria erro sem login) e o "
+                    + "botão de ver o álbum ainda não aparece no "
+                    + "convite. Para ele aparecer: abra o álbum no "
+                    + "Google Fotos → Compartilhar → criar link, "
+                    + "copie o link "
+                    + "photos.app.goo.gl e cole em “Colar link de "
+                    + "compartilhamento” no menu do link.";
         }
-        String fluxo = "Fluxo certo: deixe o PhotoHub criar o álbum no "
-                + "primeiro upload, compartilhe ESSE álbum no Google Fotos "
-                + "e cole o link aqui editando o link — ou cole a URL longa "
-                + "da página do álbum (photos.google.com/album/AF1Qip...), "
-                + "que identifica o álbum existente.";
-        if ("photos.app.goo.gl".equalsIgnoreCase(host)) {
-            return "⚠️ Esse link curto do álbum não traz a identificação "
-                    + "do álbum, então os uploads podem criar OUTRO álbum "
-                    + "com o mesmo nome e o compartilhado ficar vazio. "
-                    + fluxo;
-        }
-        return "⚠️ Não encontrei a identificação do álbum (AF1Qip...) "
-                + "nesse link, então os uploads podem criar OUTRO álbum "
-                + "com o mesmo nome. " + fluxo;
+        return "⚠️ Esse endereço não é um link público de "
+                + "compartilhamento do Google Fotos "
+                + "(photos.app.goo.gl/… ou "
+                + "photos.google.com/share/…?key=…), então ele "
+                + "não vai para o convidado e o botão de ver o álbum "
+                + "não aparece no convite. Compartilhe o álbum no "
+                + "Google Fotos e cole o "
+                + "link photos.app.goo.gl em “Colar link de "
+                + "compartilhamento” no menu do link.";
     }
 
     /** Se a URL traz a key e há álbum nomeado, mapeia nome→key. */
@@ -212,12 +251,12 @@ final class HubDb extends SQLiteOpenHelper {
     }
 
     /**
-     * URL automática do álbum: com álbum preenchido e key conhecida
-     * (criada pelo PhotoHub no primeiro upload ou mapeada via URL longa
-     * colada), a página da pessoa mostra o álbum sem share_url manual.
-     * Álbum vazio ou sem key ainda = "". O gotohp NÃO compartilha o
-     * álbum (só cria e adiciona itens): para a pessoa ver sem login, o
-     * dono compartilha uma vez no Google Fotos.
+     * URL PRIVADA automática do álbum (photos.google.com/album/<key>):
+     * com álbum preenchido e key conhecida (criada pelo PhotoHub ao
+     * criar o link, no primeiro upload ou mapeada via URL longa
+     * colada). Só para o DONO abrir/compartilhar — nunca vai para o
+     * convidado (404 sem login). Álbum vazio ou sem key ainda = "".
+     * O gotohp NÃO compartilha o álbum (só cria e adiciona itens).
      */
     synchronized String albumUrlFor(String album) {
         if (album == null || album.trim().isEmpty()) return "";
@@ -225,12 +264,35 @@ final class HubDb extends SQLiteOpenHelper {
         return key == null ? "" : "https://photos.google.com/album/" + key;
     }
 
-    /** share_url manual tem prioridade sobre o link automático. */
+    /**
+     * Link do álbum seguro para o CONVIDADO: somente o link público
+     * colado manualmente. URL privada (/album/...) salva ou
+     * automática nunca sai daqui — sem link público, "".
+     */
     synchronized String effectiveShareUrl(Link link) {
-        if (link.shareUrl != null && !link.shareUrl.isEmpty()) {
-            return link.shareUrl;
-        }
-        return albumUrlFor(link.album);
+        return AlbumEnsure.shareUrl(link.shareUrl, albumUrlFor(link.album));
+    }
+
+    /** URL para o dono abrir o álbum e compartilhar (privada). */
+    synchronized String ownerAlbumUrl(Link link) {
+        return AlbumEnsure.ownerUrl(link.shareUrl, albumUrlFor(link.album));
+    }
+
+    /**
+     * Salva só o share_url (fluxo "Colar link de compartilhamento"),
+     * sem mexer em título/álbum/validade/cota. Retorna o aviso
+     * informativo ou null se o link não existe.
+     */
+    synchronized String updateShareUrl(String id, String shareUrl) {
+        Link existing = getLink(id);
+        if (existing == null) return null;
+        ContentValues values = new ContentValues();
+        values.put("share_url", shareUrl == null ? "" : shareUrl);
+        int rows = getWritableDatabase().update("links", values, "id=?",
+                new String[]{id});
+        if (rows == 0) return null;
+        applyShareMapping(existing.album, shareUrl);
+        return shareUrlNotice(existing.album, shareUrl);
     }
 
     /**
@@ -313,7 +375,7 @@ final class HubDb extends SQLiteOpenHelper {
         getWritableDatabase().insertOrThrow("links", null, values);
         applyShareMapping(link.album, link.shareUrl);
         link.notice = joinNotices(dupNotice,
-                shareUrlWarning(link.album, link.shareUrl));
+                shareUrlNotice(link.album, link.shareUrl));
         return link;
     }
 
@@ -346,7 +408,7 @@ final class HubDb extends SQLiteOpenHelper {
         if (rows == 0) return null;
         applyShareMapping(album, shareUrl);
         return joinNotices(dupNotice, renameNotice,
-                shareUrlWarning(album, shareUrl));
+                shareUrlNotice(album, shareUrl));
     }
 
     private Link readLink(Cursor c) {
@@ -438,6 +500,55 @@ final class HubDb extends SQLiteOpenHelper {
             }
         }
         return map;
+    }
+
+    static final class Device {
+        String id, name, nickname;
+        long updated;
+    }
+
+    /** Todos os dispositivos conhecidos (API admin), recentes primeiro. */
+    synchronized List<Device> listDevices() {
+        List<Device> devices = new ArrayList<>();
+        try (Cursor c = getReadableDatabase().query("devices", null, null,
+                null, null, null, "updated DESC")) {
+            while (c.moveToNext()) {
+                Device device = new Device();
+                device.id = c.getString(c.getColumnIndexOrThrow("id"));
+                device.name = c.getString(c.getColumnIndexOrThrow("name"));
+                device.nickname =
+                        c.getString(c.getColumnIndexOrThrow("nickname"));
+                device.updated =
+                        c.getLong(c.getColumnIndexOrThrow("updated"));
+                if (device.name == null || device.name.isEmpty()) {
+                    device.name = "Dispositivo desconhecido";
+                }
+                if (device.nickname == null) device.nickname = "";
+                devices.add(device);
+            }
+        }
+        return devices;
+    }
+
+    synchronized boolean deviceExists(String id) {
+        if (id == null) return false;
+        try (Cursor c = getReadableDatabase().query("devices",
+                new String[]{"id"}, "id=?", new String[]{id},
+                null, null, null)) {
+            return c.moveToFirst();
+        }
+    }
+
+    /** Contagem de jobs por estado (resumo da fila na API admin). */
+    synchronized java.util.Map<String, Long> jobCountsByState() {
+        java.util.Map<String, Long> counts = new java.util.LinkedHashMap<>();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT state,count(*) FROM jobs GROUP BY state", null)) {
+            while (c.moveToNext()) {
+                counts.put(c.getString(0), c.getLong(1));
+            }
+        }
+        return counts;
     }
 
     synchronized void setDeviceNickname(String id, String nickname) {
@@ -642,15 +753,164 @@ final class HubDb extends SQLiteOpenHelper {
     synchronized void saveAlbumKey(String albumName, String key) {
         if (albumName == null || albumName.trim().isEmpty()
                 || key == null || !key.startsWith("AF1Qip")) return;
+        String oldKey = albumKeyFor(albumName);
+        boolean keyChanged = oldKey != null && !oldKey.equals(key);
         getWritableDatabase().execSQL(
-                "INSERT INTO albums(name,album_key,created) VALUES(?,?,?) "
-                        + "ON CONFLICT(name) DO UPDATE SET album_key=excluded.album_key",
+                "INSERT INTO albums(name,album_key,created,last_error) "
+                        + "VALUES(?,?,?,'') "
+                        + "ON CONFLICT(name) DO UPDATE SET "
+                        + "album_key=excluded.album_key,last_error=''"
+                        + (keyChanged
+                                ? ",share_url=NULL,share_verified=0,"
+                                        + "share_attempt=0,share_error=''"
+                                : ""),
                 new Object[]{albumNorm(albumName), key, now()});
     }
 
+    // ---------- compartilhamento automático do álbum ----------
+
+    /** ShareURL automática salva (pública), ou "" se ainda não há. */
+    synchronized String albumAutoShareUrlFor(String albumName) {
+        if (albumName == null || albumName.trim().isEmpty()) return "";
+        try (Cursor c = getReadableDatabase().query("albums",
+                new String[]{"share_url"}, "name=?",
+                new String[]{albumNorm(albumName)}, null, null, null)) {
+            if (!c.moveToFirst()) return "";
+            String url = c.getString(0);
+            return url == null ? "" : url;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** Interruptores do share automático já conferidos no aparelho? */
+    synchronized boolean albumShareVerifiedFor(String albumName) {
+        if (albumName == null || albumName.trim().isEmpty()) return false;
+        try (Cursor c = getReadableDatabase().query("albums",
+                new String[]{"share_verified"}, "name=?",
+                new String[]{albumNorm(albumName)}, null, null, null)) {
+            return c.moveToFirst() && c.getInt(0) == 1;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    synchronized long albumShareAttemptFor(String albumName) {
+        if (albumName == null || albumName.trim().isEmpty()) return 0;
+        try (Cursor c = getReadableDatabase().query("albums",
+                new String[]{"share_attempt"}, "name=?",
+                new String[]{albumNorm(albumName)}, null, null, null)) {
+            return c.moveToFirst() ? c.getLong(0) : 0;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    synchronized String albumShareErrorFor(String albumName) {
+        if (albumName == null || albumName.trim().isEmpty()) return "";
+        try (Cursor c = getReadableDatabase().query("albums",
+                new String[]{"share_error"}, "name=?",
+                new String[]{albumNorm(albumName)}, null, null, null)) {
+            if (!c.moveToFirst()) return "";
+            String error = c.getString(0);
+            return error == null ? "" : error;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** Guarda a ShareURL automática e o estado de conferência. */
+    synchronized void saveAlbumAutoShare(String albumName, String shareUrl,
+                                         boolean verified) {
+        if (albumName == null || albumName.trim().isEmpty()
+                || !AlbumEnsure.isPublicShareUrl(shareUrl)) return;
+        getWritableDatabase().execSQL(
+                "UPDATE albums SET share_url=?,share_verified=?,"
+                        + "share_error='',share_attempt=? WHERE name=?",
+                new Object[]{shareUrl.trim(), verified ? 1 : 0, now(),
+                        albumNorm(albumName)});
+    }
+
+    synchronized void recordAlbumShareAttempt(String albumName, String error,
+                                              long atSeconds) {
+        if (albumName == null || albumName.trim().isEmpty()) return;
+        String shortError = error == null ? "" : error;
+        if (shortError.length() > 480) {
+            shortError = shortError.substring(0, 480);
+        }
+        getWritableDatabase().execSQL(
+                "UPDATE albums SET share_error=?,share_attempt=? WHERE name=?",
+                new Object[]{shortError, atSeconds, albumNorm(albumName)});
+    }
+
+    /**
+     * Esquece a key (álbum apagado no Google): mantém a linha com
+     * last_attempt=agora para a criação antecipada não recriar um álbum
+     * vazio em paralelo com a nova tentativa de upload pelo nome.
+     */
     synchronized void deleteAlbumKey(String albumName) {
-        getWritableDatabase().delete("albums", "name=?",
-                new String[]{albumNorm(albumName)});
+        if (albumName == null || albumName.trim().isEmpty()) return;
+        getWritableDatabase().execSQL(
+                "INSERT INTO albums(name,album_key,created,last_error,"
+                        + "last_attempt) VALUES(?,NULL,?,'',?) "
+                        + "ON CONFLICT(name) DO UPDATE SET album_key=NULL,"
+                        + "last_error='',last_attempt=excluded.last_attempt,"
+                        + "share_url=NULL,share_verified=0,share_attempt=0,"
+                        + "share_error=''",
+                new Object[]{albumNorm(albumName), now(), now()});
+    }
+
+    // ---------- AlbumEnsure.Store ----------
+
+    @Override
+    public synchronized String keyFor(String album) {
+        return albumKeyFor(album);
+    }
+
+    @Override
+    public synchronized void saveKey(String album, String key) {
+        saveAlbumKey(album, key);
+    }
+
+    @Override
+    public synchronized String errorFor(String album) {
+        if (album == null || album.trim().isEmpty()) return "";
+        try (Cursor c = getReadableDatabase().query("albums",
+                new String[]{"last_error"}, "name=?",
+                new String[]{albumNorm(album)}, null, null, null)) {
+            if (!c.moveToFirst()) return "";
+            String error = c.getString(0);
+            return error == null ? "" : error;
+        }
+    }
+
+    @Override
+    public synchronized long lastAttemptFor(String album) {
+        if (album == null || album.trim().isEmpty()) return 0;
+        try (Cursor c = getReadableDatabase().query("albums",
+                new String[]{"last_attempt"}, "name=?",
+                new String[]{albumNorm(album)}, null, null, null)) {
+            return c.moveToFirst() ? c.getLong(0) : 0;
+        }
+    }
+
+    @Override
+    public synchronized void recordAttempt(String album, String error,
+                                           long atSeconds) {
+        if (album == null || album.trim().isEmpty()) return;
+        String shortError = error == null ? "" : error;
+        // 480: o erro combinado (criação vazia + imagem inicial) cabe
+        // inteiro no albumError da UI/API, sem corte no meio da causa.
+        if (shortError.length() > 480) {
+            shortError = shortError.substring(0, 480);
+        }
+        getWritableDatabase().execSQL(
+                "INSERT INTO albums(name,album_key,created,last_error,"
+                        + "last_attempt) VALUES(?,NULL,?,?,?) "
+                        + "ON CONFLICT(name) DO UPDATE SET "
+                        + "last_error=excluded.last_error,"
+                        + "last_attempt=excluded.last_attempt",
+                new Object[]{albumNorm(album), now(), shortError, atSeconds});
     }
 
     /** Jobs prontos para subir (fila com due vencido), mais antigos primeiro. */

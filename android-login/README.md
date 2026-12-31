@@ -494,3 +494,77 @@ Pacote 2.7 (versionCode 14):
   tentativas. Limites: depende do serviço ligado (notificação fixa) e da
   permissão da pasta continuar válida; arquivo sem confirmação segura
   continua pendente e tenta de novo na próxima varredura.
+
+## Próxima versão (2.9, código local — não publicada)
+
+Material 3 Expressive **real**: biblioteca oficial Material Components
+for Android **1.14.0** (primeira linha com `Theme.Material3Expressive.*`;
+a 1.13.0 estável não tem Expressive), tema
+`Theme.Material3Expressive.Dark.NoActionBar` com o verde do PhotoHub
+(`res/values/themes.xml`), `DynamicColors` em runtime quando o aparelho
+suporta, e componentes reais da biblioteca: `MaterialButton` (pill),
+`MaterialCardView`, `BottomNavigationView` com indicador pill e ícones
+vetoriais, `Chip` de estado do servidor, `LoadingIndicator` no túnel,
+`LinearProgressIndicator` ondulado (variante Wavy expressiva),
+`TextInputLayout`/`TextInputEditText` mantendo a bolinha "!" dentro da
+caixa e `MaterialAlertDialogBuilder` nos diálogos. Ícone novo
+flor-lente (adaptive icon + monochrome + legado).
+
+Build migrado para **Gradle** (wrapper 8.9, AGP 8.7.3, compileSdk 35,
+targetSdk 34, minSdk 26): merge manual de AARs/AndroidX seria frágil e
+não reprodutível. Estrutura de arquivos mantida via `sourceSets`
+(`src/`, `res/`, `jniLibs/`, manifest na raiz do módulo); assets do
+portal gerados de `../index.html|app.js|style.css`; native libs sem
+compressão (`useLegacyPackaging`); mesma keystore via variáveis de
+ambiente (`KEYSTORE`, `KEYSTORE_PASS`, `KEY_ALIAS`, `KEY_PASS`).
+
+Compilar: `bash build-apk.sh` (JDK 17 + SDK android-35/build-tools 35).
+Fallback sem worker do Gradle: `build-apk-manual.sh`.
+
+2.9 (código local — não publicada): táticas do Material 3 Expressive
+aplicadas de verdade (post oficial m3.material.io/blog/
+building-with-m3-expressive): esquema claro e tonal (sai o
+verde-quase-preto; primary verde vivo, secondary lavanda, tertiary
+pêssego, tema `Theme.Material3Expressive.Light`), hero moment do
+servidor na aba Início com saudação editorial, tipografia enfatizada
+(títulos grandes por aba), variedade de formas (MaterialShapes:
+flor/cookie/trevo/sunny nos selos, cantos assimétricos nos cards),
+conteúdo contido com ênfase (cards tonais por seção, itens de
+link/recebimento/backup contidos), movimento com física (spring na
+troca de aba e no morphing de canto dos botões, LoadingIndicator,
+progresso ondulado) e barra de navegação inferior FLUTUANTE em
+cápsula arredondada com sombra e indicador pill. Funcionalidade
+preservada (5 abas, bolinha "!" nos campos, menu •••, aviso da conta
+secundária, backup automático, CrashActivity). Build da 2.9 fechado
+com aapt2 direto (daemon do Gradle não sobreviveu no ambiente) +
+`build-apk-manual.sh` com `RJAR`/`LINKED_AP`.
+
+### Álbum antecipado com imagem inicial (2.10.4, versionCode 22)
+
+A criação do álbum vazio ao criar o link (`gotohp album create`, patch
+local) falhou no aparelho na 2.10.3: o link ficava "criando álbum…"
+por ~1–2 min e voltava para "⚠️ álbum não criado ainda", com o erro
+vazio na tela. Causas tratadas na 2.10.4:
+
+- **Erro vazio**: a UI disparava o retry antes de ler o erro anterior,
+  e o coordenador escondia o erro durante a tentativa em andamento.
+  Agora o erro é lido antes do retry e `albumError` (UI e API admin)
+  mostra a última falha também durante um retry.
+- **Erro sem causa**: `shortError` agora classifica a saída do gotohp
+  (HTTP 400/401/403/429/5xx, autenticação, rede, resposta sem key,
+  timeout com a duração) sem despejar corpo de resposta nem
+  credencial na UI/API/log.
+- **Álbum vazio recusado ou pendurado**: o endpoint CreateAlbum pode
+  recusar `mediaKeys` vazio e o gotohp não põe timeout no HTTP. A
+  criação vazia agora tem timeout de 45s e, se falhar, o app sobe uma
+  **imagem inicial** mínima e determinística por álbum
+  (`photohub-album-inicial.png`, texto "Álbum criado pelo PhotoHub —
+  as fotos enviadas aparecem aqui") pelo caminho de upload normal com
+  `--album <nome>`, capturando a album key do summary. Assim o álbum
+  existe e o botão aparece na página do convite sem nenhum envio. A
+  imagem inicial pode ser apagada manualmente no Google Fotos depois
+  (apagar a imagem não apaga o álbum); retry reaproveita a mesma mídia
+  pelo hash, sem duplicar a imagem. Sem conta conectada, não há
+  fallback: o erro pede reconectar a conta.
+- Compartilhamento continua manual: o dono compartilha o álbum uma
+  vez no Google Fotos para o convidado ver sem login.

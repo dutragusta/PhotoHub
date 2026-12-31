@@ -30,3 +30,39 @@
 #create input,#login input{padding-right:50px}
 .help-btn{position:absolute;right:7px;bottom:7px;z-index:1;width:34px;height:34px;padding:0;border-radius:50%;background:#e2eee3;color:#165339;border:1px solid #b9d2bd;font-size:17px;line-height:1;display:flex;align-items:center;justify-content:center}
 .help-btn:hover{background:#cfe6d2;color:#165339}
+
+/* Página do convidado (design enviado pelo Gustavo, 31/12/2026):
+   valores dos estilos computados do arquivo dele. Só portal. */
+html[data-mode="portal"] body{background:#eef3ea;color:#171d19;font-family:"Roboto Flex",Roboto,system-ui,sans-serif;display:flex;flex-direction:column;min-height:100dvh}
+html[data-mode="portal"] header,html[data-mode="portal"] main{width:min(100%,438px);margin:0 auto;padding-left:24px;padding-right:24px}
+html[data-mode="portal"] header{padding-top:20px;padding-bottom:0;border-bottom:0}
+html[data-mode="portal"] header strong{display:flex;align-items:center;gap:10px;font-size:18px;font-weight:800;letter-spacing:0;height:32px}
+html[data-mode="portal"] header .logo{flex:0 0 32px}
+html[data-mode="portal"] #mode{display:none}
+html[data-mode="portal"] main{flex:1;display:flex;flex-direction:column;padding-top:0;padding-bottom:28px}
+html[data-mode="portal"] #portal{max-width:none;margin:0;text-align:left;flex:1;display:flex;flex-direction:column}
+html[data-mode="portal"] .hero{background:#b7efc4;color:#00210a;border-radius:40px;padding:32px 24px;margin-top:40px}
+html[data-mode="portal"] .hero .kicker{font-size:20px;font-weight:500;line-height:24px;margin:0;color:#00210a}
+html[data-mode="portal"] .hero h1{font-size:52px;font-weight:800;line-height:56px;letter-spacing:0;margin:4px 0 12px;color:#00210a;overflow-wrap:anywhere}
+html[data-mode="portal"] .hero .sub{font-size:17px;line-height:24px;margin:0;color:#00210a}
+html[data-mode="portal"] #drop{background:transparent;border:0;border-radius:0;padding:0;margin:28px 0 0}
+html[data-mode="portal"] #drop .btn{margin:0;width:100%;text-align:center}
+html[data-mode="portal"] #drop .primary{display:flex;align-items:center;justify-content:center;gap:12px;min-height:96px;background:#146c2e;color:#fff;border-radius:48px;font-size:20px;font-weight:700;padding:16px 24px}
+html[data-mode="portal"] #drop .primary:hover{background:#0f5a26;color:#fff}
+html[data-mode="portal"] #drop .files{display:flex;align-items:center;justify-content:center;min-height:48px;background:transparent;color:#146c2e;font-size:16px;font-weight:700;padding:6px;margin-top:8px}
+html[data-mode="portal"] #drop .files:hover{background:transparent;color:#0f5a26;text-decoration:underline}
+html[data-mode="portal"] #albumAction{margin:16px 0 0}
+html[data-mode="portal"] #albumAction:empty{margin:0}
+html[data-mode="portal"] #albumAction .share-link{display:flex;align-items:center;justify-content:center;min-height:56px;background:#fff;color:#146c2e;border:1px solid #146c2e;border-radius:28px;font-size:16px;font-weight:700;padding:6px;text-decoration:none}
+html[data-mode="portal"] #albumAction .share-link:hover{background:#f2fbf0;color:#0f5a26}
+html[data-mode="portal"] #albumAction small{display:block;margin-top:10px;font-weight:400;letter-spacing:0;color:#414941;font-size:14px;line-height:20px;text-align:center}
+html[data-mode="portal"] .guest-foot{margin-top:auto;padding-top:48px;text-align:center}
+html[data-mode="portal"] .guest-foot>p{color:#414941;font-size:15px;line-height:22px;margin:0}
+html[data-mode="portal"] #helpToggle{background:transparent;color:#146c2e;font-size:15px;font-weight:500;min-height:48px;padding:6px;text-decoration:underline}
+html[data-mode="portal"] #helpToggle:hover{background:transparent;color:#0f5a26;text-decoration:underline}
+html[data-mode="portal"] #helpBox{text-align:left;background:#fff;border:1px solid #d7e2d4;border-radius:20px;padding:16px 18px;margin-top:4px}
+html[data-mode="portal"] #helpBox p{color:#414941;font-size:14px;line-height:21px;margin:0 0 10px}
+html[data-mode="portal"] #helpBox p:last-child{margin-bottom:0}
+html[data-mode="portal"] #wakeNote{margin-top:16px}
+html[data-mode="portal"] #uploads .row{margin:12px 0 0}
+@media(max-width:380px){html[data-mode="portal"] .hero h1{font-size:44px;line-height:48px}html[data-mode="portal"] #drop .primary{font-size:18px}}

@@ -16,6 +16,7 @@ test('PhotoHub HTTP + SQLite',async t=>{
  if(a[1]==='--help'){console.log('--threads');process.exit()}
  if(a[0]==='creds'&&a[1]==='add'){const v=fs.readFileSync(0,'utf8').trim();if(v.length<20)process.exit(4);fs.writeFileSync(process.env.PH_HOME+'/creds-ok',String(v.length));console.log('ok');process.exit()}
  if(a[0]==='creds'&&a[1]==='list'){console.log('Credentials:');console.log('  * teste@example.com');process.exit()}
+ if(a[0]==='album'&&a[1]==='create'){fs.appendFileSync(process.env.PH_HOME+'/album-create.log',JSON.stringify(a)+String.fromCharCode(10));if(a[2]==='ErroAlbum'){console.error('Error: creating album: album access denied');process.exit(1)}console.log(JSON.stringify({albumKey:'AF1Qip'+a[2].replace(/\W/g,''),album:a[2]}));process.exit()}
  if(a[0]!=='upload')process.exit(3)
  fs.appendFileSync(process.env.PH_HOME+'/cli-args.log',JSON.stringify(a)+String.fromCharCode(10))
  const paths=a.slice(1).filter(x=>x.startsWith('/'))
@@ -58,6 +59,17 @@ test('PhotoHub HTTP + SQLite',async t=>{
  link=created.links[0].id;assert.equal(created.links[0].album,'Viagem')
  await call('dashboard',{},404)
  const info=await call('info');assert.equal(info.title,'Viagem');assert.equal(info.album,'Viagem')
+ // Álbum criado ao criar o link (antes de qualquer upload), mas sem
+ // link público colado: estado unshared e NENHUMA URL privada para o
+ // convidado (a /album/... dá 404 sem login). A URL privada fica só
+ // no dashboard (album_url, para o dono abrir/compartilhar).
+ let albumLink
+ for(let i=0;i<50;i++){albumLink=(await call('@dashboard')).links.find(x=>x.title==='Viagem');if(albumLink.album_state==='unshared')break;await wait(100)}
+ assert.equal(albumLink.album_state,'unshared','álbum criado sem link público = unshared')
+ assert.equal(albumLink.album_share_url,'','sem link público, nada para o convidado')
+ assert.equal(albumLink.album_url,'https://photos.google.com/album/AF1QipViagem','URL privada só no painel do dono')
+ const info2=await call('info')
+ assert.equal(info2.albumState,'unshared');assert.equal(info2.albumShareUrl,'');assert.equal(info2.shareUrl,'')
  })
  await t.test('link do álbum compartilhado: validação, /info e migração',async()=>{
  const savedLink=link
@@ -83,7 +95,10 @@ test('PhotoHub HTTP + SQLite',async t=>{
  assert.equal(dash.links.find(x=>x.title==='Viagem').album,'Viagem','migração preserva álbum')
  assert.equal(dash.links.find(x=>x.title==='Viagem').share_url,'','migração cria share_url vazio')
  link=savedLink
- assert.equal((await call('info')).shareUrl,'')
+ // Álbum já criado, ainda sem link público: /info NÃO expõe a URL
+ // privada (convidado sem login receberia 404).
+ const infoMig=await call('info')
+ assert.equal(infoMig.shareUrl,'');assert.equal(infoMig.albumState,'unshared')
  })
  await t.test('extensão, assinatura e cota',async()=>{
  await call('start',{...meta,name:'a.exe'},400);await call('start',{...meta,size:2**31},507)
@@ -104,7 +119,7 @@ test('PhotoHub HTTP + SQLite',async t=>{
  assert.ok(!fs.existsSync(root+'/'+id),'cópia local apagada após confirmar')
  const calls=fs.readFileSync(root+'/cli-args.log','utf8').trim().split('\n').map(JSON.parse)
  const last=calls.at(-1)
- assert.equal(last[last.indexOf('--album')+1],'Viagem')
+ assert.equal(last[last.indexOf('--album')+1],'AF1QipViagem','upload usa a key do álbum criado na criação do link')
  assert.equal(last[last.indexOf('--threads')+1],'4')
  assert.ok(last.some(x=>x.endsWith('/viagem.jpg')),'nome original preservado: '+last)
  const st=await call('status');assert.equal(st.state,'confirmado');assert.equal(st.album,'Viagem')
@@ -264,11 +279,13 @@ test('PhotoHub HTTP + SQLite',async t=>{
  assert.equal(after.title,'Viagem editada');assert.equal(after.album,'Manual')
  assert.equal(after.expires,before.expires,'days vazio mantém a validade')
  assert.equal(after.cap,2*2**30)
- assert.equal(edited.notice,'','URL longa com key não gera aviso')
+ assert.match(edited.notice,/URL privada do álbum guardada/,'URL /album/ avisa que é privada')
+ assert.match(edited.notice,/NÃO vai para o convidado/)
  assert.equal(edited.jobs.filter(j=>j.link===link).length,jobsBefore,'jobs antigos preservados')
  const info=await call('info')
  assert.equal(info.title,'Viagem editada');assert.equal(info.album,'Manual')
- assert.equal(info.shareUrl,'https://photos.google.com/album/AF1QipManual123')
+ assert.equal(info.shareUrl,'','URL privada salva não vai para o convidado')
+ assert.equal(info.albumState,'unshared','link com URL privada cai em unshared')
  // Upload seguinte vai para o álbum manual existente, pela key extraída.
  const b=Buffer.alloc(64,51);b.set([255,216,255])
  assert.equal((await sendFile('manual.jpg',b)).state,'confirmado')
@@ -290,17 +307,17 @@ test('PhotoHub HTTP + SQLite',async t=>{
  assert.equal(albumKeyOf('sharekey'),'AF1QipShareKey9')
  // /u/0/album/AF1Qip... idem.
  const u0=await call('@create',{title:'U0',album:'U0Album',shareUrl:'https://photos.google.com/u/0/album/AF1QipU0Key',days:2,gb:1})
- assert.equal(u0.notice,'');assert.equal(albumKeyOf('u0album'),'AF1QipU0Key')
+ assert.match(u0.notice,/URL privada/);assert.equal(albumKeyOf('u0album'),'AF1QipU0Key')
  // Link curto: aviso claro e nenhum mapeamento inventado.
  const curto=await call('@create',{title:'Curto',album:'Curto',shareUrl:'https://photos.app.goo.gl/abc123',days:2,gb:1})
- assert.match(curto.notice,/link curto/)
+ assert.match(curto.notice,/link público/)
  assert.match(curto.notice,/OUTRO álbum/)
  assert.equal(albumKeyOf('curto'),null,'link curto não mapeia key')
  // URL longa sem key e host errado também avisam sem mapear.
  const semKey=await call('@create',{title:'SemKey',album:'SemKey',shareUrl:'https://photos.google.com/album/12345',days:2,gb:1})
- assert.match(semKey.notice,/AF1Qip/);assert.equal(albumKeyOf('semkey'),null)
+ assert.match(semKey.notice,/URL privada/);assert.equal(albumKeyOf('semkey'),null)
  const hostErrado=await call('@create',{title:'Host',album:'HostErrado',shareUrl:'https://example.com/album/AF1QipFake',days:2,gb:1})
- assert.match(hostErrado.notice,/AF1Qip/);assert.equal(albumKeyOf('hosterrado'),null)
+ assert.match(hostErrado.notice,/não é um link público/);assert.equal(albumKeyOf('hosterrado'),null)
  // Sem álbum nomeado, share_url curto não gera aviso (só serve p/ ver).
  const semAlbum=await call('@create',{title:'SoVer',album:'',shareUrl:'https://photos.app.goo.gl/xyz',days:2,gb:1})
  assert.equal(semAlbum.notice,'')
@@ -325,19 +342,29 @@ test('PhotoHub HTTP + SQLite',async t=>{
  assert.equal(created.links[0].album_url,'','sem key, dashboard sem album_url')
  link=created.links[0].id
  assert.equal((await call('info')).shareUrl,'','antes do 1º upload, sem link automático')
- // Primeiro upload cria o álbum e guarda a key: /status e /info passam a
- // expor a URL automática, sem share_url manual.
+ // Álbum criado e key guardada, sem link público: unshared, /status e
+ // /info sem URL para o convidado; URL privada só no painel do dono.
  const b1=Buffer.alloc(64,61);b1.set([255,216,255])
  assert.equal((await sendFile('auto1.jpg',b1)).state,'confirmado')
  const autoUrl='https://photos.google.com/album/AF1QipAutoLink'
- assert.equal((await call('status')).shareUrl,autoUrl,'/status expõe link automático após criar álbum')
- assert.equal((await call('info')).shareUrl,autoUrl)
- assert.equal((await call('@dashboard')).links.find(x=>x.id===link).album_url,autoUrl)
- // share_url manual tem prioridade sobre o automático.
- await call('@edit',{id:link,title:'Auto',album:'AutoLink',days:null,gb:1,shareUrl:'https://photos.app.goo.gl/manual1'})
- assert.equal((await call('info')).shareUrl,'https://photos.app.goo.gl/manual1','manual vence o automático')
+ const stAuto=await call('status')
+ assert.equal(stAuto.shareUrl,'','/status não expõe URL privada ao convidado')
+ assert.equal(stAuto.albumState,'unshared')
+ assert.equal((await call('info')).shareUrl,'')
+ const dashAuto=(await call('@dashboard')).links.find(x=>x.id===link)
+ assert.equal(dashAuto.album_url,autoUrl,'painel do dono tem a URL privada')
+ assert.equal(dashAuto.album_share_url,'')
+ assert.equal(dashAuto.album_state,'unshared')
+ // Colar o link público: vira ready e o convite ganha o botão.
+ const pasted=await call('@edit',{id:link,title:'Auto',album:'AutoLink',days:null,gb:1,shareUrl:'https://photos.app.goo.gl/manual1'})
+ assert.equal(pasted.notice,'','link público com álbum conhecido não gera aviso')
+ const infoReady=await call('info')
+ assert.equal(infoReady.shareUrl,'https://photos.app.goo.gl/manual1','link público vai para o convidado')
+ assert.equal(infoReady.albumState,'ready','álbum + link público = ready')
  await call('@edit',{id:link,title:'Auto',album:'AutoLink',days:null,gb:1,shareUrl:''})
- assert.equal((await call('info')).shareUrl,autoUrl,'sem manual, volta o automático')
+ const infoUnshared=await call('info')
+ assert.equal(infoUnshared.shareUrl,'','sem link público, volta a não expor nada')
+ assert.equal(infoUnshared.albumState,'unshared')
  // Nome de álbum repetido: aviso informativo de mesmo destino, sem bloquear.
  const dup=await call('@create',{title:'Auto2',album:'autolink',days:2,gb:1})
  assert.match(dup.notice,/MESMO álbum/)
@@ -353,7 +380,7 @@ test('PhotoHub HTTP + SQLite',async t=>{
  assert.match(renamed.notice,/título lá dentro não muda/)
  assert.equal(albumKeyOf('renomeado'),'AF1QipAutoLink','key copiada para o novo nome')
  assert.equal(albumKeyOf('autolink'),'AF1QipAutoLink','mapeamento antigo preservado')
- assert.equal((await call('info')).shareUrl,autoUrl,'link renomeado aponta para o mesmo álbum')
+ assert.equal((await call('info')).shareUrl,'','link renomeado segue sem expor URL privada')
  const b2=Buffer.alloc(64,62);b2.set([255,216,255])
  assert.equal((await sendFile('auto2.jpg',b2)).state,'confirmado')
  let calls=fs.readFileSync(root+'/cli-args.log','utf8').trim().split('\n').map(JSON.parse)
@@ -375,7 +402,7 @@ test('PhotoHub HTTP + SQLite',async t=>{
  // Com prova (mediakey): marca duplicado sem subir bytes.
  const dup=await call('check',{name:'viagem-copia.jpg',size:buf.length,hash:sha(buf),deviceId:'dev-check-123',deviceName:'Android · Chrome'})
  assert.equal(dup.duplicate,true);assert.equal(dup.state,'duplicado')
- assert.equal(dup.album,'Manual');assert.match(dup.shareUrl,/AF1QipManual123/)
+ assert.equal(dup.album,'Manual');assert.equal(dup.shareUrl,'','duplicada não expõe URL privada');assert.equal(dup.albumState,'unshared')
  assert.ok(!fs.existsSync(root+'/'+dup.id),'nenhum byte gravado para a duplicada')
  let dash=await call('@dashboard')
  const dupJob=dash.jobs.find(j=>j.id===dup.id)

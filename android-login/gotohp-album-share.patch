@@ -1,0 +1,300 @@
+diff --git a/core/share_album.go b/core/share_album.go
+new file mode 100644
+index 0000000..7d4d51d
+--- /dev/null
++++ b/core/share_album.go
+@@ -0,0 +1,155 @@
++package core
++
++import (
++	"bytes"
++	"encoding/hex"
++	"fmt"
++	"net/http"
++	"time"
++
++	"google.golang.org/protobuf/encoding/protowire"
++)
++
++// ShareAlbumResult holds the outcome of sharing an album by link.
++type ShareAlbumResult struct {
++	SharedAlbumKey string
++	ShareURL       string
++	ShareToken     string
++}
++
++// Templates captured by agusibrahim/gpmc-go from the official app.
++// Field 3 carries the sharing options block; its exact semantics
++// (collaboration/comments/location toggles) are unproven.
++var (
++	shareField3Template, _ = hex.DecodeString(
++		"1a3c100128013a080a040802100110013a080a04080210021001" +
++			"3a080a040801100110013a080a040801100210013a080a040803" +
++			"10011001720408011002",
++	)
++	shareField5Template, _ = hex.DecodeString(
++		"2a88010a2e12001a0022002a00320c0a0012001a0022002a003a" +
++			"003a004200520062006a0412001a007a020a00920100a2010022" +
++			"020a004a005a0c0a0a0a0022002a0032004a0072240a220a1e0a" +
++			"00120812060a020a001a001a1022060a020a001a002a060a020a" +
++			"001a0012008a01009201060a0012020a00a2010612040a001200" +
++			"b20100ba0100c20100",
++	)
++	shareField10Template, _ = hex.DecodeString(
++		"5288010a2e12001a0022002a00320c0a0012001a0022002a003a" +
++			"003a004200520062006a0412001a007a020a00920100a2010022" +
++			"020a004a005a0c0a0a0a0022002a0032004a0072240a220a1e0a" +
++			"00120812060a020a001a001a1022060a020a001a002a060a020a" +
++			"001a0012008a01009201060a0012020a00a2010612040a001200" +
++			"b20100ba0100c20100",
++	)
++)
++
++// ShareAlbum generates a public share link for an album.
++// optionsTemplate overrides the field-3 options block when non-empty
++// (spike: map which bytes control the sharing toggles).
++func (a *Api) ShareAlbum(albumMediaKey string, optionsTemplate []byte) (*ShareAlbumResult, error) {
++	var reqBody []byte
++	if len(optionsTemplate) > 0 {
++		reqBody = append(reqBody, optionsTemplate...)
++	} else {
++		reqBody = append(reqBody, shareField3Template...)
++	}
++
++	// Field 4: { 1: 1, 2: { 1: { 1: albumMediaKey } }, 7: 1, 9: 2 }
++	var f4 []byte
++	f4 = protowire.AppendTag(f4, 1, protowire.VarintType)
++	f4 = protowire.AppendVarint(f4, 1)
++	var f1Inner []byte
++	f1Inner = protowire.AppendTag(f1Inner, 1, protowire.BytesType)
++	f1Inner = protowire.AppendString(f1Inner, albumMediaKey)
++	var f1Outer []byte
++	f1Outer = protowire.AppendTag(f1Outer, 1, protowire.BytesType)
++	f1Outer = protowire.AppendBytes(f1Outer, f1Inner)
++	f4 = protowire.AppendTag(f4, 2, protowire.BytesType)
++	f4 = protowire.AppendBytes(f4, f1Outer)
++	f4 = protowire.AppendTag(f4, 7, protowire.VarintType)
++	f4 = protowire.AppendVarint(f4, 1)
++	f4 = protowire.AppendTag(f4, 9, protowire.VarintType)
++	f4 = protowire.AppendVarint(f4, 2)
++	reqBody = protowire.AppendTag(reqBody, 4, protowire.BytesType)
++	reqBody = protowire.AppendBytes(reqBody, f4)
++
++	reqBody = append(reqBody, shareField5Template...)
++
++	reqBody = protowire.AppendTag(reqBody, 8, protowire.VarintType)
++	reqBody = protowire.AppendVarint(reqBody, uint64(time.Now().UnixMilli()))
++
++	for _, flag := range []uint64{3, 1, 2, 5, 6} {
++		reqBody = protowire.AppendTag(reqBody, 9, protowire.VarintType)
++		reqBody = protowire.AppendVarint(reqBody, flag)
++	}
++
++	reqBody = append(reqBody, shareField10Template...)
++
++	bearerToken, err := a.BearerToken()
++	if err != nil {
++		return nil, fmt.Errorf("failed to get bearer token: %w", err)
++	}
++	headers := map[string]string{
++		"Accept-Encoding":          "gzip",
++		"Accept-Language":          a.language,
++		"Content-Type":             "application/x-protobuf",
++		"User-Agent":               a.userAgent,
++		"Authorization":            "Bearer " + bearerToken,
++		"x-goog-ext-173412678-bin": "CgcIAhClARgC",
++		"x-goog-ext-174067345-bin": "CgIIAg==",
++	}
++	req, err := http.NewRequest("POST",
++		"https://photosdata-pa.googleapis.com/6439526531001121323/11663664809460121647",
++		bytes.NewReader(reqBody))
++	if err != nil {
++		return nil, fmt.Errorf("failed to create request: %w", err)
++	}
++	for k, v := range headers {
++		req.Header.Set(k, v)
++	}
++	resp, err := a.client.Do(req)
++	if err != nil {
++		return nil, fmt.Errorf("request failed: %w", err)
++	}
++	defer func() { _ = resp.Body.Close() }()
++	bodyBytes, err := ReadResponseBody(resp)
++	if err != nil {
++		return nil, fmt.Errorf("failed to read response body: %w", err)
++	}
++	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
++		return nil, fmt.Errorf("share album failed with status %d: %s", resp.StatusCode, string(bodyBytes))
++	}
++
++	res := &ShareAlbumResult{}
++	b := bodyBytes
++	for len(b) > 0 {
++		num, typ, n := protowire.ConsumeTag(b)
++		if n < 0 {
++			break
++		}
++		b = b[n:]
++		if typ == protowire.BytesType {
++			v, n2 := protowire.ConsumeBytes(b)
++			if n2 >= 0 {
++				switch num {
++				case 1:
++					res.SharedAlbumKey = string(v)
++				case 2:
++					res.ShareURL = string(v)
++				case 5:
++					res.ShareToken = string(v)
++				}
++			}
++		}
++		nskip := protowire.ConsumeFieldValue(num, typ, b)
++		if nskip < 0 {
++			break
++		}
++		b = b[nskip:]
++	}
++	if res.ShareURL == "" {
++		return nil, fmt.Errorf("share album: no share URL in response (%d bytes)", len(bodyBytes))
++	}
++	return res, nil
++}
+diff --git a/internal/cli/album.go b/internal/cli/album.go
+new file mode 100644
+index 0000000..594e4f9
+--- /dev/null
++++ b/internal/cli/album.go
+@@ -0,0 +1,111 @@
++package cli
++
++import (
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"strings"
++
++	"github.com/spf13/cobra"
++
++	"app/core"
++)
++
++// newAlbumCommand adds `album create <name>`: creates an EMPTY Google
++// Photos album with the selected account (or --account) and prints
++// {"albumKey":"AF1Qip...","album":"<name>"} as JSON on stdout.
++// PhotoHub patch (not upstream): upstream only creates albums as a side
++// effect of `upload --album <name>`, which needs media items. Creating
++// the album up front lets the invite page link to it before any upload.
++// Note: this does NOT share the album; guests without the owner's login
++// only see it after the owner shares it once in Google Photos.
++func newAlbumCommand() *cobra.Command {
++	cmd := &cobra.Command{
++		Use:   "album",
++		Short: "Manage Google Photos albums",
++		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
++			configPath, _ := cmd.Flags().GetString("config")
++			if err := core.LoadConfig(configPath); err != nil {
++				return fmt.Errorf("failed to load config: %w", err)
++			}
++			return nil
++		},
++	}
++	create := &cobra.Command{
++		Use:   "create <name>",
++		Short: "Create an empty album and print its album key as JSON",
++		Args:  cobra.ExactArgs(1),
++		RunE: func(cmd *cobra.Command, args []string) error {
++			name := strings.TrimSpace(args[0])
++			if name == "" {
++				return fmt.Errorf("album name must not be empty")
++			}
++			account, _ := cmd.Flags().GetString("account")
++			api, err := core.NewApi(core.ApiOptions{Account: account})
++			if err != nil {
++				return fmt.Errorf("creating album %q: %w", name, err)
++			}
++			albumKey, err := api.CreateAlbum(name, nil)
++			if err != nil {
++				return fmt.Errorf("creating album %q: %w", name, err)
++			}
++			if albumKey == "" {
++				return fmt.Errorf("creating album %q: no album key returned", name)
++			}
++			out, err := json.Marshal(map[string]string{
++				"albumKey": albumKey,
++				"album":    name,
++			})
++			if err != nil {
++				return err
++			}
++			fmt.Println(string(out))
++			return nil
++		},
++	}
++	create.Flags().String("account", "",
++		"account email to create the album with (default: the selected account)")
++	cmd.AddCommand(create)
++
++	share := &cobra.Command{
++		Use:   "share <albumKey>",
++		Short: "Share an album by link and print the share URL as JSON",
++		Args:  cobra.ExactArgs(1),
++		RunE: func(cmd *cobra.Command, args []string) error {
++			account, _ := cmd.Flags().GetString("account")
++			optionsHex, _ := cmd.Flags().GetString("options-hex")
++			var options []byte
++			if optionsHex != "" {
++				var err error
++				options, err = hex.DecodeString(optionsHex)
++				if err != nil {
++					return fmt.Errorf("invalid --options-hex: %w", err)
++				}
++			}
++			api, err := core.NewApi(core.ApiOptions{Account: account})
++			if err != nil {
++				return fmt.Errorf("sharing album: %w", err)
++			}
++			res, err := api.ShareAlbum(args[0], options)
++			if err != nil {
++				return fmt.Errorf("sharing album: %w", err)
++			}
++			out, err := json.Marshal(map[string]string{
++				"sharedAlbumKey": res.SharedAlbumKey,
++				"shareUrl":       res.ShareURL,
++				"shareToken":     res.ShareToken,
++			})
++			if err != nil {
++				return err
++			}
++			fmt.Println(string(out))
++			return nil
++		},
++	}
++	share.Flags().String("account", "",
++		"account email to share with (default: the selected account)")
++	share.Flags().String("options-hex", "",
++		"override field-3 sharing options template (hex, spike only)")
++	cmd.AddCommand(share)
++	return cmd
++}
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index e628d20..b655dfc 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -37,7 +37,7 @@ func IsCLIInvocation(args []string) bool {
+ 		case strings.HasPrefix(arg, "-"):
+ 			return false
+ 		default:
+-			return slices.Contains([]string{"upload", "credentials", "creds", "help", "version"}, arg)
++			return slices.Contains([]string{"upload", "credentials", "creds", "album", "help", "version"}, arg)
+ 		}
+ 	}
+ 	return false
+@@ -79,7 +79,7 @@ func newRootCommand(info Info) *cobra.Command {
+ 	}
+ 	root.SetVersionTemplate("gotohp v{{.Version}}\n")
+ 	root.PersistentFlags().StringP("config", "c", "", "path to config file")
+-	root.AddCommand(newUploadCommand(), newCredentialsCommand(), &cobra.Command{
++	root.AddCommand(newUploadCommand(), newCredentialsCommand(), newAlbumCommand(), &cobra.Command{
+ 		Use:   "version",
+ 		Short: "Show version information",
+ 		Args:  cobra.NoArgs,

@@ -1,0 +1,97 @@
+diff --git a/internal/cli/album.go b/internal/cli/album.go
+new file mode 100644
+index 0000000..9510784
+--- /dev/null
++++ b/internal/cli/album.go
+@@ -0,0 +1,69 @@
++package cli
++
++import (
++	"encoding/json"
++	"fmt"
++	"strings"
++
++	"github.com/spf13/cobra"
++
++	"app/core"
++)
++
++// newAlbumCommand adds `album create <name>`: creates an EMPTY Google
++// Photos album with the selected account (or --account) and prints
++// {"albumKey":"AF1Qip...","album":"<name>"} as JSON on stdout.
++// PhotoHub patch (not upstream): upstream only creates albums as a side
++// effect of `upload --album <name>`, which needs media items. Creating
++// the album up front lets the invite page link to it before any upload.
++// Note: this does NOT share the album; guests without the owner's login
++// only see it after the owner shares it once in Google Photos.
++func newAlbumCommand() *cobra.Command {
++	cmd := &cobra.Command{
++		Use:   "album",
++		Short: "Manage Google Photos albums",
++		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
++			configPath, _ := cmd.Flags().GetString("config")
++			if err := core.LoadConfig(configPath); err != nil {
++				return fmt.Errorf("failed to load config: %w", err)
++			}
++			return nil
++		},
++	}
++	create := &cobra.Command{
++		Use:   "create <name>",
++		Short: "Create an empty album and print its album key as JSON",
++		Args:  cobra.ExactArgs(1),
++		RunE: func(cmd *cobra.Command, args []string) error {
++			name := strings.TrimSpace(args[0])
++			if name == "" {
++				return fmt.Errorf("album name must not be empty")
++			}
++			account, _ := cmd.Flags().GetString("account")
++			api, err := core.NewApi(core.ApiOptions{Account: account})
++			if err != nil {
++				return fmt.Errorf("creating album %q: %w", name, err)
++			}
++			albumKey, err := api.CreateAlbum(name, nil)
++			if err != nil {
++				return fmt.Errorf("creating album %q: %w", name, err)
++			}
++			if albumKey == "" {
++				return fmt.Errorf("creating album %q: no album key returned", name)
++			}
++			out, err := json.Marshal(map[string]string{
++				"albumKey": albumKey,
++				"album":    name,
++			})
++			if err != nil {
++				return err
++			}
++			fmt.Println(string(out))
++			return nil
++		},
++	}
++	create.Flags().String("account", "",
++		"account email to create the album with (default: the selected account)")
++	cmd.AddCommand(create)
++	return cmd
++}
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index e628d20..b655dfc 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -37,7 +37,7 @@ func IsCLIInvocation(args []string) bool {
+ 		case strings.HasPrefix(arg, "-"):
+ 			return false
+ 		default:
+-			return slices.Contains([]string{"upload", "credentials", "creds", "help", "version"}, arg)
++			return slices.Contains([]string{"upload", "credentials", "creds", "album", "help", "version"}, arg)
+ 		}
+ 	}
+ 	return false
+@@ -79,7 +79,7 @@ func newRootCommand(info Info) *cobra.Command {
+ 	}
+ 	root.SetVersionTemplate("gotohp v{{.Version}}\n")
+ 	root.PersistentFlags().StringP("config", "c", "", "path to config file")
+-	root.AddCommand(newUploadCommand(), newCredentialsCommand(), &cobra.Command{
++	root.AddCommand(newUploadCommand(), newCredentialsCommand(), newAlbumCommand(), &cobra.Command{
+ 		Use:   "version",
+ 		Short: "Show version information",
+ 		Args:  cobra.NoArgs,

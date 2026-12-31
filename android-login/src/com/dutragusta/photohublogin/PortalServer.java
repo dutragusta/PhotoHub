@@ -217,9 +217,16 @@ final class PortalServer {
                 JSONObject response = new JSONObject();
                 response.put("title", link.title);
                 response.put("album", link.album);
-                // Manual tem prioridade; sem ele, álbum preenchido com
-                // key conhecida entra automático na página da pessoa.
-                response.put("shareUrl", db.effectiveShareUrl(link));
+                // Link antigo com álbum sem key: abrir o convite também
+                // dispara a criação (com backoff, sem bloquear a página).
+                engine.ensureAlbumAsync(link.album, false);
+                // Só link PÚBLICO vai para o convidado: a URL privada
+                // /album/<key> dá 404 sem login e nunca sai daqui.
+                // Sem link público, "" e a página mostra texto
+                // discreto (estado unshared), sem botão quebrado.
+                response.put("shareUrl", engine.albumShareUrl(link));
+                response.put("albumShareUrl", engine.albumShareUrl(link));
+                response.put("albumState", engine.albumState(link));
                 response.put("chunk", HubEngine.CHUNK);
                 sendJson(out, 200, response);
                 return;
@@ -266,7 +273,9 @@ final class PortalServer {
                     response.put("id", id);
                     response.put("state", "duplicado");
                     response.put("album", link.album);
-                    response.put("shareUrl", db.effectiveShareUrl(link));
+                    response.put("shareUrl", engine.albumShareUrl(link));
+                    response.put("albumShareUrl", engine.albumShareUrl(link));
+                    response.put("albumState", engine.albumState(link));
                 }
                 sendJson(out, 200, response);
                 return;
@@ -380,11 +389,14 @@ final class PortalServer {
             response.put("name", current.name);
             response.put("note", current.note);
             response.put("album", link.album);
-            // Dinâmico: assim que o primeiro upload cria o álbum e a key
-            // é guardada, o portal mostra o link sem recarregar.
+            // Dinâmico: assim que o dono cola o link público, o
+            // portal mostra o botão sem recarregar. URL privada
+            // nunca é exposta ao convidado.
             HubDb.Link freshLink2 = db.getLink(link.id);
-            response.put("shareUrl", db.effectiveShareUrl(
-                    freshLink2 != null ? freshLink2 : link));
+            HubDb.Link shareLink = freshLink2 != null ? freshLink2 : link;
+            response.put("shareUrl", engine.albumShareUrl(shareLink));
+            response.put("albumShareUrl", engine.albumShareUrl(shareLink));
+            response.put("albumState", engine.albumState(shareLink));
             sendJson(out, 200, response);
         } catch (ApiError e) {
             JSONObject response = new JSONObject();

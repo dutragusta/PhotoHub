@@ -359,3 +359,35 @@ Validado em aparelho real (Moto G9 Play, 22/12/2026): compilação ARM64, login 
 - https://github.com/termux/proot-distro
 - https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/
 - https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/cloudflared-parameters/run-parameters/
+
+## Próxima versão (2.9, código local — não publicada)
+
+App Android com Material 3 Expressive real (Material Components 1.14.0,
+tema `Theme.Material3Expressive.Dark`, componentes da biblioteca,
+DynamicColors) e ícone flor-lente. Build do app migrado para Gradle
+(wrapper 8.9 + AGP 8.7.3); detalhes em `android-login/README.md`.
+
+Correção 2.8.1: a 2.8 crashava ao abrir por dois bugs do build manual —
+o `R.jar` não entrava no dex (nenhuma classe R em runtime) e o campo
+dentro do `TextInputLayout` recebia `FrameLayout.LayoutParams` em vez de
+`LinearLayout.LayoutParams` (`ClassCastException`). Ambos corrigidos;
+app ganhou tela de erro com stack trace (`CrashActivity`) em vez de
+"falhas contínuas" sem pista. Validado abrindo no Moto G9 Play.
+
+2.9 (código local — não publicada): táticas do Material 3 Expressive
+aplicadas de verdade (post oficial m3.material.io/blog/
+building-with-m3-expressive): esquema claro e tonal (sai o
+verde-quase-preto; primary verde vivo, secondary lavanda, tertiary
+pêssego, tema `Theme.Material3Expressive.Light`), hero moment do
+servidor na aba Início com saudação editorial, tipografia enfatizada
+(títulos grandes por aba), variedade de formas (MaterialShapes:
+flor/cookie/trevo/sunny nos selos, cantos assimétricos nos cards),
+conteúdo contido com ênfase (cards tonais por seção, itens de
+link/recebimento/backup contidos), movimento com física (spring na
+troca de aba e no morphing de canto dos botões, LoadingIndicator,
+progresso ondulado) e barra de navegação inferior FLUTUANTE em
+cápsula arredondada com sombra e indicador pill. Funcionalidade
+preservada (5 abas, bolinha "!" nos campos, menu •••, aviso da conta
+secundária, backup automático, CrashActivity). Build da 2.9 fechado
+com aapt2 direto (daemon do Gradle não sobreviveu no ambiente) +
+`build-apk-manual.sh` com `RJAR`/`LINKED_AP`.

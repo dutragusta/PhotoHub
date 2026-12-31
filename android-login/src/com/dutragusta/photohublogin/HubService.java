@@ -14,16 +14,24 @@ import android.os.IBinder;
 import android.os.PowerManager;
 
 /**
- * Serviço em primeiro plano do PhotoHub standalone: mantém portal (8787),
- * fila de upload e WakeLock parcial enquanto ligado, com notificação fixa.
- * A preferência "servidor ligado" permite ao BootReceiver religar após
- * reiniciar o aparelho.
+ * Serviço em primeiro plano do PhotoHub standalone: mantém a API admin
+ * (8798, controle pelo iPhone), a fila de upload, o WakeLock parcial e —
+ * quando a preferência "servidor ligado" está ativa — o portal de
+ * convidados (8787). Desligar o portal NÃO derruba o serviço nem o
+ * admin: é pelo admin que o iPhone religa portal e túnel. O botão
+ * "Desligar" da notificação encerra tudo (portal, túnel, admin e
+ * serviço); o admin volta ao abrir o app ou religar o servidor.
+ * A preferência permite ao BootReceiver religar após reiniciar.
  */
 public class HubService extends Service {
 
     static final String PREFS = "photohub";
     static final String PREF_SERVER_ON = "servidor_ligado";
     static final String ACTION_STOP = "com.dutragusta.photohublogin.PARAR";
+    static final String ACTION_PORTAL_ON =
+            "com.dutragusta.photohublogin.PORTAL_LIGAR";
+    static final String ACTION_PORTAL_OFF =
+            "com.dutragusta.photohublogin.PORTAL_DESLIGAR";
     private static final String CHANNEL = "photohub-servidor";
     private static final int NOTIFICATION_ID = 1;
 
@@ -54,17 +62,33 @@ public class HubService extends Service {
         editor.apply();
     }
 
-    static void start(Context context) {
-        setPreferenceOn(context, true);
+    private static void send(Context context, String action) {
         Intent intent = new Intent(context, HubService.class);
+        if (action != null) intent.setAction(action);
         if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent);
         else context.startService(intent);
     }
 
+    /** Sobe o serviço (admin + fila) sem mudar a preferência do portal. */
+    static void ensureRunning(Context context) {
+        send(context, null);
+    }
+
+    /** Liga/desliga só o portal; admin e serviço continuam de pé. */
+    static void setPortal(Context context, boolean on) {
+        setPreferenceOn(context, on);
+        if (!on) TunnelManager.stop();
+        send(context, on ? ACTION_PORTAL_ON : ACTION_PORTAL_OFF);
+    }
+
+    /** Compatível com os chamadores antigos: ligar = portal ligado. */
+    static void start(Context context) {
+        setPortal(context, true);
+    }
+
+    /** Desligar o servidor = portal desligado (admin continua). */
     static void stop(Context context) {
-        setPreferenceOn(context, false);
-        TunnelManager.stop();
-        context.stopService(new Intent(context, HubService.class));
+        setPortal(context, false);
     }
 
     @Override
@@ -73,20 +97,13 @@ public class HubService extends Service {
         createChannel();
         running = true;
         portalError = "";
-        // Sobe portal e fila ANTES da notificação, para o texto dela já
-        // refletir a porta real (ou o erro de bind).
+        // Admin e fila sobem antes da notificação, para o texto dela já
+        // refletir o estado real. O portal só sobe se a preferência
+        // estiver ligada.
+        AdminServer.ensureStarted(this);
         HubEngine.get(this).start();
         if (AutoBackup.enabled(this)) AutoBackup.startScheduler(this);
-        portal = new PortalServer(this);
-        try {
-            portal.start();
-        } catch (Exception e) {
-            portalError = PortalServer.bindError();
-            if (portalError.isEmpty()) {
-                portalError = "Portal não abriu: "
-                        + e.getClass().getSimpleName() + " " + e.getMessage();
-            }
-        }
+        if (preferenceOn(this)) startPortal();
         Notification notification = buildNotification();
         if (Build.VERSION.SDK_INT >= 34) {
             // specialUse: sem o limite de horas do tipo dataSync, o servidor
@@ -107,18 +124,60 @@ public class HubService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            stop(this);
+        String action = intent == null ? null : intent.getAction();
+        if (ACTION_STOP.equals(action)) {
+            // Desligar tudo pela notificação: portal, túnel, admin, serviço.
+            setPreferenceOn(this, false);
+            TunnelManager.stop();
+            stopPortal();
+            AdminServer.stop();
             stopSelf();
             return START_NOT_STICKY;
         }
+        if (ACTION_PORTAL_ON.equals(action)) {
+            startPortal();
+        } else if (ACTION_PORTAL_OFF.equals(action)) {
+            TunnelManager.stop();
+            stopPortal();
+        }
+        refreshNotification();
         return START_STICKY;
+    }
+
+    private synchronized void startPortal() {
+        if (portal != null && portal.isRunning()) return;
+        portalError = "";
+        portal = new PortalServer(this);
+        try {
+            portal.start();
+        } catch (Exception e) {
+            portalError = PortalServer.bindError();
+            if (portalError.isEmpty()) {
+                portalError = "Portal não abriu: "
+                        + e.getClass().getSimpleName() + " " + e.getMessage();
+            }
+        }
+    }
+
+    private synchronized void stopPortal() {
+        if (portal != null) portal.stop();
+        portal = null;
+        portalError = "";
+    }
+
+    private void refreshNotification() {
+        NotificationManager manager =
+                (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (manager != null) {
+            manager.notify(NOTIFICATION_ID, buildNotification());
+        }
     }
 
     @Override
     public void onDestroy() {
         running = false;
-        if (portal != null) portal.stop();
+        stopPortal();
+        AdminServer.stop();
         AutoBackup.stopScheduler();
         HubEngine.get(this).stop();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
@@ -152,12 +211,18 @@ public class HubService extends Service {
         Notification.Builder builder = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CHANNEL)
                 : new Notification.Builder(this);
+        String text;
+        if (PortalServer.isPortalRunning()) {
+            text = "Portal na porta " + PortalServer.port()
+                    + " · fila de envio ativa";
+        } else if (!portalError.isEmpty()) {
+            text = "⚠️ Portal não abriu — abra o app para ver o erro";
+        } else {
+            text = "Portal desligado · controle pelo iPhone ativo";
+        }
         return builder
                 .setContentTitle("PhotoHub rodando")
-                .setContentText(PortalServer.isPortalRunning()
-                        ? "Portal na porta " + PortalServer.port()
-                                + " · fila de envio ativa"
-                        : "⚠️ Portal não abriu — abra o app para ver o erro")
+                .setContentText(text)
                 .setSmallIcon(android.R.drawable.stat_sys_upload)
                 .setContentIntent(openIntent)
                 .setOngoing(true)

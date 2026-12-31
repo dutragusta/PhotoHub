@@ -2,7 +2,12 @@ package com.dutragusta.photohublogin;
 
 import android.content.ContentValues;
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
 import android.system.Os;
+import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -78,6 +83,371 @@ final class HubEngine {
 
     File gotohpBinary() {
         return new File(context.getApplicationInfo().nativeLibraryDir, "libgotohp.so");
+    }
+
+    // ---------- criação antecipada do álbum ----------
+
+    private volatile AlbumEnsure.Coordinator albumCoordinator;
+
+    /**
+     * Coordenador da criação antecipada: executor de uma thread só
+     * (daemon), runner = criação vazia via gotohp com fallback da
+     * imagem inicial (createAlbumViaGotohp). Ver AlbumEnsure para
+     * idempotência/backoff.
+     */
+    AlbumEnsure.Coordinator albumCoordinator() {
+        AlbumEnsure.Coordinator coordinator = albumCoordinator;
+        if (coordinator == null) {
+            synchronized (this) {
+                coordinator = albumCoordinator;
+                if (coordinator == null) {
+                    java.util.concurrent.ExecutorService executor =
+                            java.util.concurrent.Executors
+                                    .newSingleThreadExecutor(runnable -> {
+                                        Thread thread = new Thread(runnable,
+                                                "photohub-album");
+                                        thread.setDaemon(true);
+                                        return thread;
+                                    });
+                    coordinator = new AlbumEnsure.Coordinator(db,
+                            this::createAlbumViaGotohp, executor,
+                            HubDb::now);
+                    albumCoordinator = coordinator;
+                }
+            }
+        }
+        return coordinator;
+    }
+
+    // Criação vazia = auth + 1 POST; se passar disso, ou o endpoint
+    // pendurou (o gotohp não põe timeout no HTTP) ou a rede está ruim
+    // — nos dois casos o fallback pelo upload assume. Na 2.10.3 eram
+    // 90s e o estado ficava "criando…" por ~1–2 min antes do erro.
+    private static final long ALBUM_CREATE_TIMEOUT_SECONDS = 45;
+    // Imagem inicial é um PNG pequeno: auth + hash check + upload +
+    // commit + criar álbum. Teto generoso, mas finito — nunca os
+    // 3600s da fila, para não travar o coordenador/worker.
+    private static final long PLACEHOLDER_TIMEOUT_SECONDS = 240;
+
+    /**
+     * Cria o álbum e devolve a key: primeiro vazio
+     * (`gotohp album create`); se falhar, fallback subindo a imagem
+     * inicial determinística com `--album <nome>` (caminho de upload
+     * já provado no aparelho), capturando a album key do summary.
+     * Falha dos dois vira mensagem curta com as duas causas (sem
+     * despejar saída crua/corpo de resposta no erro nem no log).
+     */
+    private String createAlbumViaGotohp(String album) throws Exception {
+        if (!gotohpBinary().exists()) {
+            throw new IllegalStateException(
+                    "O gotohp não está neste aparelho; o álbum nasce no "
+                            + "primeiro envio.");
+        }
+        ExecResult result = execGotohp(
+                Arrays.asList("album", "create", album),
+                ALBUM_CREATE_TIMEOUT_SECONDS);
+        String key = result.exitCode == 0 && !result.timedOut
+                ? AlbumEnsure.parseAlbumKey(result.output) : null;
+        if (key != null) return key;
+        String createError = AlbumEnsure.shortError(result.output,
+                result.exitCode, result.timedOut,
+                ALBUM_CREATE_TIMEOUT_SECONDS);
+        Log.w("PhotoHubAlbum", "album create falhou: " + createError);
+        if (!AlbumEnsure.shouldFallbackToPlaceholder(result.output,
+                result.timedOut)) {
+            throw new IllegalStateException(
+                    "Não foi possível criar o álbum: " + createError
+                            + ". O link continua válido para enviar fotos.");
+        }
+        try {
+            String placeholderKey = createAlbumWithPlaceholder(album);
+            Log.i("PhotoHubAlbum",
+                    "álbum criado pela imagem inicial (fallback)");
+            return placeholderKey;
+        } catch (Exception e) {
+            String placeholderError = e.getMessage() == null
+                    || e.getMessage().isEmpty()
+                    ? "falha inesperada" : e.getMessage();
+            Log.w("PhotoHubAlbum",
+                    "fallback da imagem inicial falhou: " + placeholderError);
+            throw new IllegalStateException(AlbumEnsure.combinedError(
+                    createError, placeholderError));
+        }
+    }
+
+    /**
+     * Fallback: gera o PNG inicial (conteúdo determinístico por álbum)
+     * e sobe com `--album <nome>`, o que cria o álbum com essa imagem
+     * e devolve a album key no summary. Idempotência: o coordenador
+     * serializa por álbum e não repete com key salva; se um retry
+     * acontecer sem key (ex.: imagem confirmada mas key não veio), o
+     * mesmo conteúdo cai no hash check do gotohp e reaproveita a
+     * mídia, sem duplicar a imagem. A cópia local é apagada sempre; a
+     * imagem no Google Fotos pode ser apagada manualmente depois.
+     */
+    private String createAlbumWithPlaceholder(String album) throws Exception {
+        String existing = db.albumKeyFor(album);
+        if (existing != null) return existing;
+        File dir = new File(root, ".album-placeholder-"
+                + sha256Bytes(AlbumEnsure.norm(album)
+                        .getBytes(StandardCharsets.UTF_8)).substring(0, 16));
+        File placeholder = new File(dir, AlbumEnsure.PLACEHOLDER_FILE_NAME);
+        try {
+            if (!dir.exists() && !dir.mkdirs()) {
+                throw new IllegalStateException(
+                        "não consegui preparar a imagem inicial no aparelho");
+            }
+            writePlaceholderPng(placeholder, album);
+            // Data fixa: a imagem inicial não finge ser foto de hoje e
+            // o upload fica reprodutível entre retries.
+            placeholder.setLastModified(1700000000000L);
+            UploadOutcome outcome = runUpload(
+                    java.util.Collections.singletonList(placeholder),
+                    album, false, PLACEHOLDER_TIMEOUT_SECONDS);
+            boolean mediaConfirmed = false;
+            if (outcome.summary != null) {
+                JSONObject item = resultFor(
+                        outcome.summary.optJSONArray("results"),
+                        placeholder.getName());
+                mediaConfirmed = item != null
+                        && ((item.optBoolean("success", false)
+                                && !item.optString("mediaKey", "").isEmpty())
+                        || (item.optBoolean("skipped", false)
+                                && "remote-duplicate".equals(
+                                        item.optString("skipCode", ""))));
+            }
+            String error = AlbumEnsure.placeholderError(
+                    outcome.summary != null, outcome.cliError,
+                    outcome.exitCode, outcome.timedOut,
+                    PLACEHOLDER_TIMEOUT_SECONDS, outcome.albumError,
+                    outcome.albumKey, mediaConfirmed);
+            if (error == null) return outcome.albumKey;
+            // Outro caminho (upload/backup) pode ter salvo a key
+            // enquanto o fallback rodava: ela vale, sem novo álbum.
+            String saved = db.albumKeyFor(album);
+            if (saved != null) return saved;
+            throw new IllegalStateException(error);
+        } finally {
+            placeholder.delete();
+            dir.delete();
+        }
+    }
+
+    /** PNG inicial 1200×800 com texto neutro (ver placeholderLines). */
+    private void writePlaceholderPng(File dest, String album)
+            throws Exception {
+        Bitmap bitmap = Bitmap.createBitmap(1200, 800,
+                Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(bitmap);
+            canvas.drawColor(Color.rgb(18, 61, 43));
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            paint.setColor(Color.WHITE);
+            paint.setTextAlign(Paint.Align.CENTER);
+            List<String> lines = AlbumEnsure.placeholderLines(album);
+            float[] sizes = {64f, 52f, 44f, 40f};
+            float y = 250f;
+            for (int i = 0; i < lines.size(); i++) {
+                String line = lines.get(i);
+                if (line.isEmpty()) continue;
+                paint.setTextSize(sizes[Math.min(i, sizes.length - 1)]);
+                paint.setFakeBoldText(i == 0);
+                // Encolhe até caber (nome de álbum longo).
+                while (paint.measureText(line) > 1080f
+                        && paint.getTextSize() > 24f) {
+                    paint.setTextSize(paint.getTextSize() - 4f);
+                }
+                canvas.drawText(line, 600f, y, paint);
+                y += paint.getTextSize() + 44f;
+            }
+            try (FileOutputStream out = new FileOutputStream(dest)) {
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                    throw new IllegalStateException(
+                            "não consegui gerar a imagem inicial");
+                }
+            }
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+    private static String sha256Bytes(byte[] data) throws Exception {
+        StringBuilder hex = new StringBuilder(64);
+        for (byte b : MessageDigest.getInstance("SHA-256").digest(data)) {
+            hex.append(String.format("%02x", b));
+        }
+        return hex.toString();
+    }
+
+    /**
+     * Agenda a criação do álbum vazio em segundo plano (não bloqueia
+     * criação/edição/listagem do link). force=true na criação/edição
+     * explícita; false na listagem (respeita o backoff após falha).
+     */
+    void ensureAlbumAsync(String album, boolean force) {
+        albumCoordinator().ensureAsync(album, force);
+        ensureShareAsync(album, force);
+    }
+
+    // ---------- compartilhamento automático do álbum ----------
+
+    /**
+     * Interruptores do ShareAlbum conferidos no aparelho em
+     * 31/12/2026 (álbum de teste do Gustavo): Colaborações,
+     * comentários/reações e localização nascem LIGADOS com o
+     * template original. Gustavo aceitou Colaborações ligado
+     * em 31/12/2026 ("não tem problema o botão de colaborar
+     * ficar ativo"), então a ShareURL automática é exposta na
+     * página do convite; o fluxo manual de colar o link continua
+     * valendo como fallback e tem prioridade.
+     */
+    static final boolean SHARE_TOGGLES_VERIFIED = true;
+
+    private static final long ALBUM_SHARE_TIMEOUT_SECONDS = 45;
+    private final Set<String> shareInFlight = new HashSet<>();
+    private volatile java.util.concurrent.ExecutorService shareExecutor;
+
+    private java.util.concurrent.ExecutorService shareExecutor() {
+        java.util.concurrent.ExecutorService executor = shareExecutor;
+        if (executor == null) {
+            synchronized (this) {
+                executor = shareExecutor;
+                if (executor == null) {
+                    executor = java.util.concurrent.Executors
+                            .newSingleThreadExecutor(runnable -> {
+                                Thread thread = new Thread(runnable,
+                                        "photohub-album-share");
+                                thread.setDaemon(true);
+                                return thread;
+                            });
+                    shareExecutor = executor;
+                }
+            }
+        }
+        return executor;
+    }
+
+    /**
+     * Agenda o compartilhamento automático em segundo plano: se o
+     * álbum ainda não tem key, espera/cria pelo coordenador antes
+     * (ensureSync serializa por álbum); com key e sem ShareURL
+     * automática, roda `gotohp album share <key>`. Falha registra
+     * erro curto + backoff e mantém o estado unshared (manual).
+     */
+    void ensureShareAsync(String album, boolean force) {
+        if (album == null || album.trim().isEmpty()) return;
+        String name = album.trim();
+        synchronized (shareInFlight) {
+            if (shareInFlight.contains(AlbumEnsure.norm(name))) return;
+            boolean hasKey = db.albumKeyFor(name) != null;
+            boolean hasShare = !db.albumAutoShareUrlFor(name).isEmpty();
+            if (hasShare) return;
+            if (hasKey && !AlbumEnsure.shouldShareAttempt(true, false,
+                    false, db.albumShareAttemptFor(name), HubDb.now(),
+                    force)) {
+                return;
+            }
+            shareInFlight.add(AlbumEnsure.norm(name));
+        }
+        shareExecutor().execute(() -> {
+            try {
+                String key = db.albumKeyFor(name);
+                if (key == null) {
+                    key = albumCoordinator().ensureSync(name, force);
+                }
+                if (key == null) return;
+                if (!db.albumAutoShareUrlFor(name).isEmpty()) return;
+                if (!AlbumEnsure.shouldShareAttempt(true, false, false,
+                        db.albumShareAttemptFor(name), HubDb.now(),
+                        force)) {
+                    return;
+                }
+                shareAlbumViaGotohp(name, key);
+            } finally {
+                synchronized (shareInFlight) {
+                    shareInFlight.remove(AlbumEnsure.norm(name));
+                }
+            }
+        });
+    }
+
+    private void shareAlbumViaGotohp(String album, String albumKey) {
+        long at = HubDb.now();
+        if (!gotohpBinary().exists()) {
+            db.recordAlbumShareAttempt(album,
+                    "o gotohp não está neste aparelho", at);
+            return;
+        }
+        ExecResult result = execGotohp(
+                Arrays.asList("album", "share", albumKey),
+                ALBUM_SHARE_TIMEOUT_SECONDS);
+        String shareUrl = result.exitCode == 0 && !result.timedOut
+                ? AlbumEnsure.parseShareUrl(result.output) : null;
+        if (shareUrl != null) {
+            db.saveAlbumAutoShare(album, shareUrl,
+                    SHARE_TOGGLES_VERIFIED);
+            Log.i("PhotoHubAlbum", "álbum compartilhado automaticamente"
+                    + (SHARE_TOGGLES_VERIFIED
+                            ? " (interruptores conferidos)"
+                            : " (aguardando conferência dos interruptores)"));
+            return;
+        }
+        String error = AlbumEnsure.shortError(result.output,
+                result.exitCode, result.timedOut,
+                ALBUM_SHARE_TIMEOUT_SECONDS);
+        Log.w("PhotoHubAlbum", "album share falhou: " + error);
+        db.recordAlbumShareAttempt(album,
+                "compartilhamento automático falhou: " + error, at);
+    }
+
+    /** Links existentes: garante álbum dos ativos ainda sem key. */
+    void ensureAlbumsForLinks(List<HubDb.Link> links) {
+        for (HubDb.Link link : links) {
+            if (link.active == 1 && link.expires > HubDb.now()
+                    && link.album != null && !link.album.trim().isEmpty()) {
+                ensureAlbumAsync(link.album, false);
+            }
+        }
+    }
+
+    /**
+     * "none"|"pending"|"error"|"unshared"|"ready" para a API
+     * admin/UI. ready = álbum criado E link público disponível;
+     * unshared = álbum criado, ainda sem link público (convidado
+     * não vê botão de álbum). Link antigo com URL privada salva
+     * (ex.: "maceió") cai em unshared automaticamente.
+     */
+    String albumState(HubDb.Link link) {
+        String base = albumCoordinator().stateFor(link.album);
+        if ("unshared".equals(base)
+                && !albumShareUrl(link).isEmpty()) {
+            return "ready";
+        }
+        return base;
+    }
+
+    /** Mensagem curta da última falha (também durante um retry). */
+    String albumError(HubDb.Link link) {
+        return albumCoordinator().errorFor(link.album);
+    }
+
+    /**
+     * Link do álbum para o convidado / "copiar link do álbum":
+     * link público colado manualmente (prioridade) ou a ShareURL
+     * automática do ShareAlbum, cujos interruptores já foram
+     * conferidos no aparelho e aceitos pelo Gustavo. A URL
+     * privada do álbum nunca é exposta (404 para o convidado).
+     */
+    String albumShareUrl(HubDb.Link link) {
+        return AlbumEnsure.effectiveShareUrl(link.shareUrl,
+                db.albumAutoShareUrlFor(link.album),
+                SHARE_TOGGLES_VERIFIED
+                        || db.albumShareVerifiedFor(link.album));
+    }
+
+    /** URL privada para o dono abrir o álbum e compartilhar. */
+    String ownerAlbumUrl(HubDb.Link link) {
+        return db.ownerAlbumUrl(link);
     }
 
     // ---------- ciclo de vida ----------
@@ -228,9 +598,9 @@ final class HubEngine {
     }
 
     /**
-     * Botão "Limpar recebimentos": apaga registro e arquivo local dos jobs
-     * que não estão ativos (recebendo travado, falha, revisar, confirmado e
-     * terminais), preservando "fila" e "enviando". Cada job é reservado em
+     * Botão "Limpar histórico": apaga registro e arquivo local só dos jobs
+     * confirmados/duplicados. Sem confirmação (recebendo, fila, enviando,
+     * falha, revisar, expirado) nada é apagado. Cada job é reservado em
      * busy e o estado é reconferido antes de apagar, para nunca remover
      * arquivo de envio em andamento. Retorna quantos foram apagados.
      */
@@ -376,7 +746,11 @@ final class HubEngine {
                         output.toString());
             }
         } catch (Exception e) {
-            return new ExecResult(-1, false, "");
+            // Marcador seguro (só a classe da exceção): sem ele, falha
+            // ao executar o binário virava erro genérico sem causa.
+            return new ExecResult(-1, false,
+                    "photohp-exec-failed: "
+                            + e.getClass().getSimpleName());
         }
     }
 
@@ -518,13 +892,25 @@ final class HubEngine {
             // exige a album key (AF1Qip...) devolvida no JSON da 1ª vez.
             // Álbum vazio: sem --album, vai para a biblioteca.
             String storedKey = album.isEmpty() ? null : db.albumKeyFor(album);
+            if (!album.isEmpty() && storedKey == null) {
+                // Espera/cria o álbum vazio antes de subir pelo nome:
+                // sem isso, um upload rápido durante a criação
+                // antecipada criaria um SEGUNDO álbum com o mesmo nome.
+                // Falha aqui não bloqueia: segue o caminho antigo
+                // (--album <nome> cria o álbum com as mídias).
+                storedKey = albumCoordinator().ensureSync(album, false);
+            }
             UploadOutcome outcome = runUpload(paths,
                     album.isEmpty() ? null : storedKey != null ? storedKey : album,
                     hasPair);
             if (!album.isEmpty() && storedKey != null
-                    && (outcome.cliError || !outcome.albumError.isEmpty())) {
+                    && !outcome.albumError.isEmpty()) {
                 // Key pode apontar para álbum apagado no Google: limpa e
                 // tenta uma vez pelo nome (cria novo e devolve key nova).
+                // Erro de CLI sem erro de álbum não entra: com o álbum
+                // criado na criação do link, retry pelo nome duplicaria
+                // o álbum a cada falha transitória; a fila tenta de novo
+                // com a mesma key.
                 db.deleteAlbumKey(album);
                 outcome = runUpload(paths, album, hasPair);
             }
@@ -643,6 +1029,7 @@ final class HubEngine {
         JSONObject summary;
         boolean cliError;
         boolean cancelled;
+        boolean timedOut;
         int exitCode;
         String albumError = "";
         String albumKey;
@@ -669,6 +1056,12 @@ final class HubEngine {
         return runUploadCancellable(paths, albumArg, hasPair, null);
     }
 
+    private UploadOutcome runUpload(List<File> paths, String albumArg,
+                                    boolean hasPair, long timeoutSeconds) {
+        return runUploadCancellable(paths, albumArg, hasPair, null,
+                timeoutSeconds);
+    }
+
     /**
      * Upload em lote pelo gotohp (threads 4, --no-tui, álbum por key ou
      * nome, --pair-live-photos se hasPair). Compartilhado entre a fila do
@@ -677,6 +1070,14 @@ final class HubEngine {
     UploadOutcome runUploadCancellable(List<File> paths, String albumArg,
                                        boolean hasPair,
                                        AtomicBoolean cancelFlag) {
+        return runUploadCancellable(paths, albumArg, hasPair, cancelFlag,
+                3600);
+    }
+
+    UploadOutcome runUploadCancellable(List<File> paths, String albumArg,
+                                       boolean hasPair,
+                                       AtomicBoolean cancelFlag,
+                                       long timeoutSeconds) {
         List<String> args = new ArrayList<>();
         args.add("upload");
         for (File path : paths) args.add(path.getAbsolutePath());
@@ -687,11 +1088,13 @@ final class HubEngine {
             args.add(albumArg);
         }
         if (hasPair) args.add("--pair-live-photos");
-        ExecResult result = execGotohpCancellable(args, 3600, cancelFlag);
+        ExecResult result = execGotohpCancellable(args, timeoutSeconds,
+                cancelFlag);
         UploadOutcome outcome = new UploadOutcome();
         outcome.summary = parseSummary(result.output);
         outcome.exitCode = result.exitCode;
         outcome.cancelled = result.cancelled;
+        outcome.timedOut = result.timedOut;
         outcome.cliError = !result.cancelled
                 && (result.exitCode != 0 || result.timedOut);
         if (outcome.summary != null) {

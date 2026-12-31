@@ -7,8 +7,6 @@ import java.io.File;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Túnel público via cloudflared embutido (quick tunnel, sem conta):
@@ -20,9 +18,6 @@ import java.util.regex.Pattern;
  */
 final class TunnelManager {
 
-    private static final Pattern URL_PATTERN =
-            Pattern.compile("https://[a-z0-9-]+\\.trycloudflare\\.com");
-
     private static final long START_TIMEOUT_MS = 60000;
 
     private static Process process;
@@ -30,7 +25,12 @@ final class TunnelManager {
     private static volatile String lastError = "";
     private static volatile String outputTail = "";
     private static volatile boolean starting;
+    /** Conexão registrada com a borda (URL impressa não basta: pode
+     *  nunca resolver no DNS se o registro falhar). */
+    private static volatile boolean registered;
     private static volatile boolean intentionalStop;
+    /** Watchdog já agendou o retry deste processo (leitor não reagenda). */
+    private static volatile boolean timeoutRetryScheduled;
     /** Túnel estava no ar (com URL) e o processo morreu sem ser desligado. */
     private static volatile boolean dropped;
     private static volatile long startedAtMs;
@@ -57,8 +57,14 @@ final class TunnelManager {
         return process != null && process.isAlive();
     }
 
+    /** URL pública só quando a conexão está registrada de verdade. */
     static String publicUrl() {
-        return isRunning() ? publicUrl : "";
+        return isRunning() && registered ? publicUrl : "";
+    }
+
+    /** Processo vivo E conexão registrada com a borda. */
+    static boolean isReady() {
+        return isRunning() && registered;
     }
 
     static String lastError() {
@@ -135,13 +141,17 @@ final class TunnelManager {
         lastError = "";
         outputTail = "";
         starting = true;
+        registered = false;
         intentionalStop = false;
+        timeoutRetryScheduled = false;
         dropped = false;
         startedAtMs = System.currentTimeMillis();
         try {
-            ProcessBuilder builder = new ProcessBuilder(
-                    binary.getAbsolutePath(), "tunnel", "--no-autoupdate",
-                    "--url", "http://127.0.0.1:" + PortalServer.port());
+            // Retry vai de http2: se o QUIC (UDP) estiver quebrado na
+            // rede, TCP/TLS costuma passar.
+            ProcessBuilder builder = new ProcessBuilder(TunnelLog.command(
+                    binary.getAbsolutePath(), PortalServer.port(),
+                    retryAttempt > 0));
             builder.environment().put("HOME", context.getFilesDir().getAbsolutePath());
             builder.environment().put("TMPDIR", context.getCacheDir().getAbsolutePath());
             builder.redirectErrorStream(true);
@@ -171,7 +181,7 @@ final class TunnelManager {
             return;
         }
         synchronized (TunnelManager.class) {
-            if (process != running || !starting || !publicUrl.isEmpty()
+            if (process != running || !starting || registered
                     || intentionalStop) {
                 return;
             }
@@ -180,10 +190,12 @@ final class TunnelManager {
             if (detail.length() > 800) {
                 detail = detail.substring(detail.length() - 800);
             }
-            lastError = "O túnel não subiu em 60s (sem URL do "
-                    + "trycloudflare.com). Última saída do cloudflared:"
+            lastError = "O túnel não subiu em 60s (sem conexão "
+                    + "registrada com a Cloudflare; a URL impressa pode "
+                    + "não resolver). Última saída do cloudflared:"
                     + (detail.isEmpty() ? " (nenhuma)" : "\n" + detail);
             process = null;
+            timeoutRetryScheduled = true;
             scheduleRetryLocked();
         }
         running.destroy();
@@ -199,10 +211,15 @@ final class TunnelManager {
                 running.getInputStream(), StandardCharsets.UTF_8))) {
             String line;
             while ((line = lines.readLine()) != null) {
-                Matcher matcher = URL_PATTERN.matcher(line);
-                if (matcher.find()) {
+                String url = TunnelLog.urlInLine(line);
+                if (url != null) {
+                    // Só guarda: pronto de verdade é no registro da
+                    // conexão (a URL pode nem resolver no DNS antes).
+                    publicUrl = url;
+                }
+                if (TunnelLog.isRegisteredLine(line) && !registered) {
                     boolean wasRetry = retryAttempt > 0;
-                    publicUrl = matcher.group();
+                    registered = true;
                     starting = false;
                     retryAttempt = 0;
                     nextRetryAtMs = 0;
@@ -223,7 +240,7 @@ final class TunnelManager {
             }
         } catch (Exception ignored) {
         }
-        boolean wasUp = !publicUrl.isEmpty();
+        boolean wasUp = registered;
         synchronized (TunnelManager.class) {
             // Se outro túnel já foi iniciado, este leitor antigo não pode
             // sobrescrever o estado dele.
@@ -251,8 +268,12 @@ final class TunnelManager {
                             + (detail.isEmpty() ? "" : "\n" + detail);
                 }
             }
-            if (!superseded) publicUrl = "";
+            if (!superseded) {
+                publicUrl = "";
+                registered = false;
+            }
             if (!superseded && !intentionalStop && desired
+                    && !timeoutRetryScheduled
                     && (wasUp || !lastError.isEmpty())) {
                 scheduleRetryLocked();
             }
@@ -311,6 +332,7 @@ final class TunnelManager {
         if (retryThread != null) retryThread.interrupt();
         intentionalStop = true;
         starting = false;
+        registered = false;
         publicUrl = "";
         lastError = "";
         dropped = false;

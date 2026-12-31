@@ -140,6 +140,20 @@ test('Velocidade/ETA, guia de exclusão e shareUrl (funções puras)',async()=>{
  assert.equal(run("validShareUrl('http://photos.app.goo.gl/abc')"),'')
  assert.equal(run("validShareUrl('https://photos.app.goo.gl/a b')"),'')
  assert.equal(run("validShareUrl('')"),'')
+ // Classificação público × privado (31/12/2026): só público vai ao convidado.
+ assert.equal(run("publicShareUrl('https://photos.app.goo.gl/abc123')"),'https://photos.app.goo.gl/abc123')
+ assert.equal(run("publicShareUrl('https://photos.google.com/share/AF1QipX?key=abc')"),'https://photos.google.com/share/AF1QipX?key=abc')
+ assert.equal(run("publicShareUrl('https://photos.google.com/share/AF1QipX')"),'','/share sem key não é público')
+ assert.equal(run("publicShareUrl('https://photos.google.com/album/AF1QipX')"),'','/album privado nunca é público')
+ assert.equal(run("publicShareUrl('https://example.com/share/AF1QipX?key=abc')"),'')
+ assert.equal(run("publicShareUrl('lixo')"),'')
+ assert.equal(run("isPrivateAlbumUrl('https://photos.google.com/album/AF1QipX')"),true)
+ assert.equal(run("isPrivateAlbumUrl('https://photos.google.com/u/0/album/AF1QipX')"),true)
+ assert.equal(run("isPrivateAlbumUrl('https://photos.app.goo.gl/abc')"),false)
+ assert.equal(run("pasteShareUrlError('https://photos.app.goo.gl/abc')"),null)
+ assert.match(run("pasteShareUrlError('https://photos.google.com/album/AF1QipX')"),/privado/)
+ assert.match(run("pasteShareUrlError('qualquer coisa')"),/link público/)
+ assert.match(run("pasteShareUrlError('')"),/Cole o link/)
  assert.match(run("deleteGuide('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)').steps.join(' ')"),/Fotos.*Selecionar.*lixeira/)
  assert.match(run("deleteGuide('Mozilla/5.0 (Linux; Android 14)').steps.join(' ')"),/Galeria/)
  assert.match(run("deleteGuide('Mozilla/5.0 (Windows NT 10.0)').steps.join(' ')"),/app de fotos/)
@@ -308,4 +322,56 @@ test('Painel web mostra o histórico por link',async()=>{
  assert.match(textOf(ids.links),/•••/,'ações do link no menu de três pontinhos')
  assert.match(textOf(ids.links),/Copiar link/)
  assert.match(textOf(ids.links),/Revogar/)
+})
+
+test('Convite mostra botão do álbum na abertura, sem enviar antes',async()=>{
+ // Botão só com link PÚBLICO (a URL /album/ privada dava 404).
+ const ready=portalCtx({fetchImpl:async(url)=>{
+ if(url==='/info')return Response.json({title:'Maceió',album:'maceió',shareUrl:'https://photos.app.goo.gl/teste123',albumShareUrl:'https://photos.app.goo.gl/teste123',albumState:'ready',chunk:4})
+ return Response.json({})}})
+ await settle()
+ const anchor=ready.ids.albumAction.children[0]
+ assert.equal(anchor.tagName,'a')
+ assert.equal(anchor.textContent,'Ver álbum no Google Fotos')
+ assert.equal(anchor.href,'https://photos.app.goo.gl/teste123')
+ const pending=portalCtx({fetchImpl:async(url)=>{
+ if(url==='/info')return Response.json({title:'Maceió',album:'maceió',shareUrl:'',albumShareUrl:'',albumState:'pending',chunk:4})
+ return Response.json({})}})
+ await settle()
+ assert.match(textOf(pending.ids.albumAction),/sem consumir sua cota/)
+ assert.equal(findAll(pending.ids.albumAction,n=>n.tagName==='a').length,0,'pendente não mostra botão morto')
+})
+
+test('Portal unshared: sem botão 404, texto discreto; público mostra botão',async()=>{
+ // Servidor novo: álbum criado, sem link público (unshared).
+ const unshared=portalCtx({fetchImpl:async(url)=>{
+ if(url==='/info')return Response.json({title:'maceió',album:'maceió',shareUrl:'',albumShareUrl:'',albumState:'unshared',chunk:4})
+ return Response.json({off:8,size:8,state:'confirmado',album:'maceió',note:''})
+ }})
+ await settle()
+ let box=unshared.ids.albumAction
+ assert.equal(findAll(box,n=>n.tagName==='a').length,0,'unshared não mostra botão de álbum')
+ assert.match(textOf(box),/já existe/)
+ assert.match(textOf(box),/sem consumir sua cota/)
+ assert.match(textOf(box),/quando o responsável compartilhar/)
+ // Servidor antigo mandando a URL privada: filtrada, sem botão 404.
+ const legado=portalCtx({fetchImpl:async(url)=>{
+ if(url==='/info')return Response.json({title:'maceió',album:'maceió',shareUrl:'https://photos.google.com/album/AF1QipPrivado',albumShareUrl:'https://photos.google.com/album/AF1QipPrivado',albumState:'ready',chunk:4})
+ return Response.json({off:8,size:8,state:'confirmado',album:'maceió',note:''})
+ }})
+ await settle()
+ box=legado.ids.albumAction
+ assert.equal(findAll(box,n=>n.tagName==='a').length,0,'URL privada de servidor antigo não vira botão')
+ assert.match(textOf(box),/sem consumir sua cota/)
+ // Com link público: botão + álbum só para ver.
+ const pronto=portalCtx({fetchImpl:async(url)=>{
+ if(url==='/info')return Response.json({title:'maceió',album:'maceió',shareUrl:'https://photos.app.goo.gl/abc123',albumShareUrl:'https://photos.app.goo.gl/abc123',albumState:'ready',chunk:4})
+ return Response.json({off:8,size:8,state:'confirmado',album:'maceió',note:''})
+ }})
+ await settle()
+ box=pronto.ids.albumAction
+ const anchor=findAll(box,n=>n.tagName==='a')[0]
+ assert.equal(anchor?.href,'https://photos.app.goo.gl/abc123','botão com link público')
+ assert.match(textOf(box),/sem consumir sua cota/)
+ assert.match(textOf(box),/Envie por esta página/)
 })

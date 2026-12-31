@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Material 3 Expressive REAL (Material Components 1.14.0), 2.9:
+  tema oficial Theme.Material3Expressive.Light.NoActionBar com esquema
+  leve e tonal do PhotoHub — primary verde vivo, secondary lavanda,
+  tertiary pêssego, superfícies claras (sai o verde-quase-preto).
+  DynamicColors é aplicado em runtime (MainActivity) quando o
+  aparelho suporta, sem trocar a identidade.
+-->
+<resources>
+    <style name="Theme.PhotoHub" parent="Theme.Material3Expressive.Light.NoActionBar">
+        <item name="colorPrimary">#146C2E</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorPrimaryContainer">#B7EFC4</item>
+        <item name="colorOnPrimaryContainer">#063D1C</item>
+        <item name="colorSecondary">#5B4BC4</item>
+        <item name="colorOnSecondary">#FFFFFF</item>
+        <item name="colorSecondaryContainer">#E3DCFF</item>
+        <item name="colorOnSecondaryContainer">#2B1B69</item>
+        <item name="colorTertiary">#9C5A00</item>
+        <item name="colorOnTertiary">#FFFFFF</item>
+        <item name="colorTertiaryContainer">#FFDFB8</item>
+        <item name="colorOnTertiaryContainer">#5A3200</item>
+        <item name="colorError">#B3261E</item>
+        <item name="colorOnError">#FFFFFF</item>
+        <item name="colorErrorContainer">#F9DEDC</item>
+        <item name="colorOnErrorContainer">#410E0B</item>
+        <item name="colorSurface">#FDFEFB</item>
+        <item name="colorOnSurface">#16211A</item>
+        <item name="colorSurfaceVariant">#E9F2E2</item>
+        <item name="colorOnSurfaceVariant">#4A5A4E</item>
+        <item name="colorSurfaceContainerLowest">#FFFFFF</item>
+        <item name="colorSurfaceContainerLow">#F3F6EE</item>
+        <item name="colorSurfaceContainer">#EDF3E6</item>
+        <item name="colorSurfaceContainerHigh">#E9F2E2</item>
+        <item name="colorSurfaceContainerHighest">#DFEBD6</item>
+        <item name="colorOutline">#6E8268</item>
+        <item name="colorOutlineVariant">#C4D4BE</item>
+        <item name="android:colorBackground">#F3F6EE</item>
+        <item name="android:statusBarColor">#F3F6EE</item>
+        <item name="android:navigationBarColor">#F3F6EE</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <!-- Formas expressivas: cantos grandes e variados. -->
+        <item name="shapeAppearanceSmallComponent">@style/Shape.PhotoHub.Small</item>
+        <item name="shapeAppearanceMediumComponent">@style/Shape.PhotoHub.Medium</item>
+        <item name="shapeAppearanceLargeComponent">@style/Shape.PhotoHub.Large</item>
+    </style>
+
+    <style name="Shape.PhotoHub.Small" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">14dp</item>
+    </style>
+    <style name="Shape.PhotoHub.Medium" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">22dp</item>
+    </style>
+    <style name="Shape.PhotoHub.Large" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">32dp</item>
+    </style>
+</resources>

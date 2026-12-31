@@ -1,0 +1,112 @@
+// Versões fixadas (reprodutível, como build-gotohp.sh/build-zxing.sh):
+// - Android Gradle Plugin 8.7.3 + Gradle 8.9 (wrapper), JDK 17.
+// - Material Components 1.14.0: primeira linha com os temas
+//   Theme.Material3Expressive.* (a 1.13.0 estável não tem Expressive).
+// - ZXing core 3.5.3 (QR code), mesma versão do build-zxing.sh.
+plugins {
+    id 'com.android.application' version '8.7.3'
+}
+
+android {
+    namespace 'com.dutragusta.photohublogin'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.dutragusta.photohublogin'
+        minSdk 26
+        targetSdk 34
+        versionCode 28
+        versionName '2.10.8'
+    }
+
+    // Estrutura histórica do projeto (sem mover arquivos):
+    // fontes em src/, recursos em res/, manifest na raiz do módulo,
+    // binários embutidos em jniLibs/.
+    sourceSets {
+        main {
+            manifest.srcFile 'AndroidManifest.xml'
+            java.srcDirs = ['src']
+            res.srcDirs = ['res']
+            jniLibs.srcDirs = ['jniLibs']
+            assets.srcDirs = ["$buildDir/generated/photohubAssets"]
+        }
+    }
+
+    // gotohp/cloudflared são executáveis: precisam ficar sem compressão
+    // e extraídos para nativeLibraryDir (extractNativeLibs no manifest).
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    signingConfigs {
+        // Mesma keystore de sempre (fora do repo), via ambiente:
+        // KEYSTORE=/caminho/photohub-login.keystore KEYSTORE_PASS=... KEY_PASS=...
+        // Sem KEYSTORE, usa a chave de debug do Gradle (não atualiza
+        // instalação assinada com a chave real).
+        photohub {
+            if (System.getenv('KEYSTORE')) {
+                storeFile file(System.getenv('KEYSTORE'))
+                storePassword System.getenv('KEYSTORE_PASS')
+                keyAlias System.getenv('KEY_ALIAS') ?: 'photohub-login'
+                keyPassword System.getenv('KEY_PASS') ?: System.getenv('KEYSTORE_PASS')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (System.getenv('KEYSTORE')) {
+                signingConfig signingConfigs.photohub
+            }
+        }
+        debug {
+            if (System.getenv('KEYSTORE')) {
+                signingConfig signingConfigs.photohub
+            }
+        }
+    }
+}
+
+// Assets do portal de convidados, a partir da raiz do repositório
+// (mesma regra do build-apk.sh antigo: MODE_HERE -> portal).
+tasks.register('preparePortalAssets', Copy) {
+    from('../app.js', '../style.css') {
+        into 'portal'
+    }
+    from('../index.html') {
+        into 'portal'
+        filter { line -> line.replace('MODE_HERE', 'portal') }
+    }
+    into "$buildDir/generated/photohubAssets"
+}
+tasks.matching { it.name.startsWith('merge') && it.name.endsWith('Assets') }
+        .configureEach { dependsOn 'preparePortalAssets' }
+
+dependencies {
+    implementation 'com.google.android.material:material:1.14.0'
+    implementation 'com.google.zxing:core:3.5.3'
+}
+
+// Compila no processo do Gradle (ambientes com pouca memória não
+// sustentam o worker daemon separado do javac).
+tasks.withType(JavaCompile).configureEach {
+    options.fork = true
+    options.forkOptions.memoryMaximumSize = '256m'
+}
+tasks.withType(JavaCompile).configureEach {
+    options.compilerArgs += ['-proc:none']
+}
+
+tasks.register('printRuntimeClasspath') {
+    doLast {
+        configurations.debugRuntimeClasspath.files.each { println it.absolutePath }
+    }
+}
