@@ -1,4 +1,4 @@
-# PhotoHub · Moto G9 Play
+# PhotoHub · servidor num celular Android parado
 
 Portal de recebimento privado por convite. O Node.js roda no Termux e usa SQLite integrado. O adaptador chama o gotohp-cli em Debian ARM64 via PRoot, que executa programas Linux no Android sem root. O pacote contém o código do PhotoHub. O CLI é um projeto independente baixado e compilado no aparelho.
 
@@ -15,7 +15,7 @@ são separados.
 
 Uso rápido:
 
-1. Instale o APK 2.7 no aparelho servidor (ex.: Moto G9 Play), abra o app e
+1. Instale o APK 2.7 no aparelho servidor (um celular Android parado), abra o app e
    toque em **Entrar com Google (standalone)** para conectar a conta dedicada.
 2. Toque em **Ligar servidor** (notificação fixa "PhotoHub rodando"; o
    aparelho precisa ficar ligado, na tomada e com internet) e aceite a
@@ -174,7 +174,7 @@ limitações em [`android-login/README.md`](android-login/README.md).
 
 ## Passo a passo completo (do zero ao primeiro upload)
 
-Testado de ponta a ponta em 22/12/2026 num Moto G9 Play: foto enviada pelo link de convite chegou ao Google Fotos em **qualidade original** e com o aviso **“Este item não consome espaço no armazenamento da sua conta”**. A integração continua não oficial e pode mudar; preserve outra cópia dos originais.
+Testado de ponta a ponta em 22/12/2026 num celular Android parado: foto enviada pelo link de convite chegou ao Google Fotos em **qualidade original** e com o aviso **“Este item não consome espaço no armazenamento da sua conta”**. A integração continua não oficial e pode mudar; preserve outra cópia dos originais.
 
 1. **Instale o Termux** (F-Droid ou GitHub, não a versão antiga da Play Store) e abra o app.
 2. **Baixe o PhotoHub** no Termux:
@@ -231,7 +231,7 @@ bash start.sh
 
 A instalação cria a senha local e testa o servidor com dados temporários. Requer Node 22.13 ou superior com node:sqlite, preferencialmente 24. Se o pacote LTS não tiver SQLite, confira a versão disponível no pacote nodejs do Termux. A instalação para se a biblioteca estiver ausente.
 
-1. Abra http://127.0.0.1:8788 no próprio Moto G9. Use exatamente esse endereço. Entre e crie um convite.
+1. Abra http://127.0.0.1:8788 no próprio celular servidor. Use exatamente esse endereço. Entre e crie um convite.
 2. Copie o link e abra em outra aba do mesmo celular. Selecione uma foto descartável. Confira o estado “fila” no painel. A configuração inicial PH_BACKUP=0 preserva os arquivos no aparelho.
 3. Use Ctrl+C para encerrar o servidor. Para trocar a senha execute `bash senha.sh` e reinicie. As sessões duram oito horas ou até o reinício.
 
@@ -254,9 +254,9 @@ O `gotohp-cli` não tem login por e-mail/senha. Ele aceita o valor do cookie `oa
 
 A página web do PhotoHub, sozinha, não consegue gerar essa tela e capturar o cookie: o navegador bloqueia ler cookies de `accounts.google.com` a partir de outra origem, e o `oauth_token` é HttpOnly. Por isso existe o app companheiro em `android-login/`: ele abre o EmbeddedSetup numa WebView própria, lê o cookie via `CookieManager` e entrega só para o PhotoHub local (`POST /google-login`, porta do painel e com sessão). Com o servidor rodando (`bash start.sh`), instale o APK, digite a senha do painel, entre com a conta dedicada e toque em **I agree** — sem PC e sem copiar token. Detalhes e compilação em `android-login/README.md`. As rotas manuais abaixo continuam como alternativa.
 
-Sem PC, no próprio Moto G9 (o Chrome do Android não expõe o DevTools, mas o Firefox aceita extensão de cookies):
+Sem PC, no próprio celular servidor (o Chrome do Android não expõe o DevTools, mas o Firefox aceita extensão de cookies):
 
-1. Instale o Firefox no Moto G9 e, nele, a extensão **Cookie-Editor** (addons.mozilla.org, compatível com Firefox for Android).
+1. Instale o Firefox no celular servidor e, nele, a extensão **Cookie-Editor** (addons.mozilla.org, compatível com Firefox for Android).
 2. No Firefox, abra https://accounts.google.com/EmbeddedSetup e entre com a conta dedicada.
 3. Toque em **I agree / Concordo**. A página pode ficar carregando para sempre; é o comportamento esperado.
 4. Sem sair da aba, abra o menu do Firefox → **Extensões** → **Cookie-Editor**, localize o cookie `oauth_token` e copie **só o valor** dele.
@@ -266,7 +266,7 @@ Alternativa com PC: no Chrome, abra o mesmo endereço, entre, clique em **I agre
 
 Esse valor é uma credencial: não envie por chat, não cole em issue/commit e não salve em arquivo versionado. Se precisar de arquivo temporário via USB, apague-o logo após importar.
 
-No Termux do Moto G9, importe sem gravar no histórico do shell:
+No Termux do celular servidor, importe sem gravar no histórico do shell:
 
 ```bash
 cd ~/PhotoHub
@@ -276,7 +276,7 @@ bash cli.sh creds list
 
 O `conta.sh` repassa o valor por stdin para `cli.sh creds add -`; o gotohp troca o cookie por uma credencial, valida e já deixa essa conta selecionada (marcada com `*` no `creds list`). Só use `bash cli.sh creds set seu-email@example.com` se houver mais de uma conta e a ativa não for a certa. As credenciais ficam na configuração do CLI dentro do Debian (proot). Não compartilhe tokens, logs ou backups dessa pasta. O PhotoHub usa a conta selecionada; não alterne contas na mesma base porque a deduplicação é global. Se o Google rejeitar o cookie, gere um novo no Embedded Setup e rode `bash conta.sh` de novo.
 
-Teste primeiro com uma imagem descartável própria. Troque o caminho pelo de uma imagem real. `-t`/`--threads` é flag do subcomando `upload` (não do comando raiz) e no Moto G9 Play fica em `1`: o servidor já chama o CLI com `--threads 1` e processa um item por vez, para não travar nos 4 GB de RAM nem no I/O via proot.
+Teste primeiro com uma imagem descartável própria. Troque o caminho pelo de uma imagem real. `-t`/`--threads` é flag do subcomando `upload` (não do comando raiz) e no celular servidor fica em `1`: o servidor já chama o CLI com `--threads 1` e processa um item por vez, para não travar nos 4 GB de RAM nem no I/O via proot.
 
 ```bash
 cp ~/storage/downloads/teste.jpg ~/.photohub/teste.jpg
@@ -301,7 +301,7 @@ Cada link de convite pode ter um **álbum** no Google Fotos (campo no painel). N
 
 Detalhe importante do gotohp: `--album "<nome>"` **sempre cria um álbum novo** com aquele nome; reutilizar o mesmo álbum exige passar a **album key** (`AF1Qip...`) que o JSON da primeira vez devolve. O PhotoHub guarda essa key na tabela `albums` (nome normalizado → key) e, nos envios seguintes — inclusive de outros links com o mesmo nome de álbum — chama `--album <key>`. Se a key falhar (ex.: álbum apagado no Google Fotos), ela é limpa e o worker tenta uma vez pelo nome, criando um álbum novo e guardando a key nova. Álbuns duplicados criados antes dessa correção podem ser mesclados manualmente no Google Fotos (selecionar as fotos de um e adicionar ao outro, depois apagar o vazio).
 
-Velocidade: o portal envia **até 3 arquivos em paralelo** (chunks sequenciais por arquivo) e a confirmação não segura a vaga do próximo envio; o worker agrupa os arquivos prontos do mesmo álbum numa **única invocação** do gotohp (janela de coleta de até 5s enquanto ainda há arquivos chegando, até 20 por lote) com `--threads 4` (`PH_THREADS` no modo Termux). Isso corta o custo fixo por arquivo, mas o teto continua sendo a rede: upload da casa, Wi-Fi do Moto G9 e o túnel. Arquivo pareável (Live Photo) ainda espera até 60s pelo par antes de subir sozinho.
+Velocidade: o portal envia **até 3 arquivos em paralelo** (chunks sequenciais por arquivo) e a confirmação não segura a vaga do próximo envio; o worker agrupa os arquivos prontos do mesmo álbum numa **única invocação** do gotohp (janela de coleta de até 5s enquanto ainda há arquivos chegando, até 20 por lote) com `--threads 4` (`PH_THREADS` no modo Termux). Isso corta o custo fixo por arquivo, mas o teto continua sendo a rede: upload da casa, Wi-Fi do celular servidor e o túnel. Arquivo pareável (Live Photo) ainda espera até 60s pelo par antes de subir sozinho.
 
 O CLI roda com `--no-tui` e devolve um JSON final. Só com prova nesse JSON o PhotoHub confirma sozinho: sucesso com `mediaKey` (ou duplicado remoto) marca o job como `confirmado`, grava a `mediaKey`, apaga a cópia local e a página do convidado mostra **“✅ Salvo no álbum — pode apagar do celular”**. Se o álbum falhar, o JSON não vier ou algo ficar ambíguo, o job vai para `revisar`, a cópia local é mantida e a página avisa para **não apagar ainda**. Falha do CLI continua com as tentativas automáticas.
 
@@ -342,7 +342,7 @@ node --test test.mjs ui.test.mjs
 for s in *.sh; do bash -n "$s" || exit 1; done
 ```
 
-Consulte TESTES.txt para os resultados locais. O teste HTTP usa um processo CLI simulado que falha na primeira chamada. O teste do cliente usa DOM e rede simulados. O `browser_test.py` é opcional e só roda em computador: ele exige Playwright + Chromium e **não** deve ser executado no Termux/Android (lá a validação é `node --test test.mjs ui.test.mjs` mais o teste manual no navegador do aparelho). A falta do módulo `playwright` no Moto G9 não é erro da instalação. Para executar o teste de navegador em um computador com Node e Python, use um ambiente virtual com Playwright.
+Consulte TESTES.txt para os resultados locais. O teste HTTP usa um processo CLI simulado que falha na primeira chamada. O teste do cliente usa DOM e rede simulados. O `browser_test.py` é opcional e só roda em computador: ele exige Playwright + Chromium e **não** deve ser executado no Termux/Android (lá a validação é `node --test test.mjs ui.test.mjs` mais o teste manual no navegador do aparelho). A falta do módulo `playwright` no celular servidor não é erro da instalação. Para executar o teste de navegador em um computador com Node e Python, use um ambiente virtual com Playwright.
 
 ```bash
 python -m pip install playwright
@@ -350,7 +350,7 @@ python -m playwright install chromium
 python browser_test.py
 ```
 
-Validado em aparelho real (Moto G9 Play, 22/12/2026): compilação ARM64, login pelo app companheiro, upload pelo painel e foto em qualidade original sem consumo de cota. Pendente de validação: Chromium, Safari/iOS, formatos HEIC/MOV, túnel externo e reinício via Termux:Boot. Antes de usar com um evento, teste um vídeo maior que 2 MiB, interrompa a rede, retome e confira no Google Fotos antes de limpar. Teste revogação usando outro aparelho em 4G.
+Validado em aparelho real (celular Android parado, 22/12/2026): compilação ARM64, login pelo app companheiro, upload pelo painel e foto em qualidade original sem consumo de cota. Pendente de validação: Chromium, Safari/iOS, formatos HEIC/MOV, túnel externo e reinício via Termux:Boot. Antes de usar com um evento, teste um vídeo maior que 2 MiB, interrompa a rede, retome e confira no Google Fotos antes de limpar. Teste revogação usando outro aparelho em 4G.
 
 ## Referências consultadas
 
@@ -372,7 +372,7 @@ o `R.jar` não entrava no dex (nenhuma classe R em runtime) e o campo
 dentro do `TextInputLayout` recebia `FrameLayout.LayoutParams` em vez de
 `LinearLayout.LayoutParams` (`ClassCastException`). Ambos corrigidos;
 app ganhou tela de erro com stack trace (`CrashActivity`) em vez de
-"falhas contínuas" sem pista. Validado abrindo no Moto G9 Play.
+"falhas contínuas" sem pista. Validado abrindo no celular servidor.
 
 2.9 (código local — não publicada): táticas do Material 3 Expressive
 aplicadas de verdade (post oficial m3.material.io/blog/

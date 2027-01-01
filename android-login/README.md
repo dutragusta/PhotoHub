@@ -1,6 +1,6 @@
 # PhotoHub Login (app Android companheiro)
 
-Tela de login do Google no próprio Moto G9, sem PC e sem copiar cookie na mão.
+Tela de login do Google no próprio celular servidor, sem PC e sem copiar cookie na mão.
 
 ## Como funciona
 
@@ -53,7 +53,7 @@ APK pronto em [Releases](https://github.com/dutragusta/PhotoHub/releases) (`Phot
 ## Usar
 
 1. No Termux: `cd ~/PhotoHub && bash start.sh` (deixe rodando).
-2. Instale o `PhotoHub-Login.apk` no Moto G9 e abra o app.
+2. Instale o `PhotoHub-Login.apk` no celular servidor e abra o app.
 3. Digite a senha do painel, toque em **Entrar com Google**, entre com a conta
    dedicada e toque em **I agree**.
 4. Com a conta conectada, teste uma foto descartável antes de ligar a fila:
@@ -99,7 +99,7 @@ mudou nesta versão.
 
 ### Fase 2: login e upload reais só pelo app (`1.2-proto`, versionCode 3)
 
-Confirmado no Moto G9 Play: **Testar gotohp embutido** retornou exit 0 em
+Confirmado no celular servidor: **Testar gotohp embutido** retornou exit 0 em
 `creds list` e `upload --help` — o binário Android nativo executa no aparelho.
 
 A tela inicial ganhou a seção **Modo standalone (sem Termux)**:
@@ -139,7 +139,7 @@ para acesso externo. O fluxo Termux existente continua intacto.
 
 ### Fase 1.3: correção do DNS (`1.3-proto`, versionCode 4)
 
-No teste da fase 2 no Moto G9 Play, o login standalone capturou o token,
+No teste da fase 2 no celular servidor, o login standalone capturou o token,
 mas o gotohp embutido falhou ao trocá-lo com o Google:
 
 ```
@@ -167,7 +167,7 @@ expirou; é só entrar de novo.
 
 ### Servidor completo no APK (`2.0`, versionCode 5; correções na `2.0.2`, versionCode 7; melhorias na `2.1`, versionCode 8; correções na `2.2`, versionCode 9; miniaturas no portal na `2.3`, versionCode 10; pacote completo na `2.4`, versionCode 11; editar link, link automático do álbum e melhorias 1–5 na `2.5`, versionCode 12; lista de links compacta com menu ••• na `2.6`, versionCode 13; interface Dark premium, navegação inferior, ajuda "!" dentro das caixas, aviso da conta secundária e backup automático de pasta vigiada na `2.7`, versionCode 14)
 
-Confirmado no Moto G9 Play com o `1.3-proto`: login standalone e foto de
+Confirmado no celular servidor com o `1.3-proto`: login standalone e foto de
 teste fecharam o ciclo — álbum **PhotoHub Standalone** criado, qualidade
 original e "não consome espaço". A versão 2.0 porta o servidor inteiro para
 dentro do app, sem Termux:
@@ -466,7 +466,7 @@ Pacote 2.6 (versionCode 13):
   URL longa do álbum compartilhado (mostra "link do álbum salvo").
 - Java conferido com `javac`; painel web espelha o menu (••• com
   lista suspensa) e o resumo curto. Só valida no aparelho: abertura do
-  menu, toque e rolagem da lista no Moto G9.
+  menu, toque e rolagem da lista no celular servidor.
 
 Pacote 2.7 (versionCode 14):
 
