@@ -1,0 +1,5 @@
+version: 1
+bundleID: com.dutragusta.photohub
+product: PhotoHub
+infoPath: Info.plist
+iconPath: Resources/AppIcon.png

@@ -8,3 +8,10 @@ android-login/build/
 android-login/*.apk
 *.keystore
 *.idsig
+*.pass
+*.ipa
+*.xip
+.gradle/
+android-login/.gradle/
+ios/PhotoHubiOS/.build/
+ios/PhotoHubiOS/xtool/

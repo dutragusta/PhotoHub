@@ -1,50 +1,22 @@
 #!/usr/bin/env bash
-# Compila o PhotoHub Login sem Gradle: aapt2 + javac + d8 + zipalign + apksigner.
-# Requer JDK 17 e Android SDK (platforms;android-34, build-tools;34.0.0).
+# Compila o PhotoHub com Gradle (Material 3 Expressive real exige a
+# biblioteca Material Components + AndroidX com merge de recursos).
+# Requer JDK 17 e Android SDK (platforms;android-35, build-tools;35.0.0).
 # Uso:
 #   export JAVA_HOME=/caminho/jdk ANDROID_SDK_ROOT=/caminho/sdk
-#   export KEYSTORE=/caminho/photohub-login.keystore KEYSTORE_PASS=... KEY_PASS=...
+#   export KEYSTORE=/caminho/photohub-login.keystore KEYSTORE_PASS=... \
+#          KEY_ALIAS=... KEY_PASS=...
 #   bash build-apk.sh
-# Sem KEYSTORE, gera uma chave de debug descartável (não serve para atualizar
-# um app já instalado com outra assinatura).
+# Sem KEYSTORE, assina com a chave de debug do Gradle (não atualiza
+# instalação assinada com a chave real).
+# Binários embutidos: jniLibs/arm64-v8a/libgotohp.so e libcloudflared.so
+# (gere com build-gotohp.sh e build-cloudflared.sh).
+# Ambiente sem rede direta ao Google Maven / sem worker do Gradle:
+# veja build-apk-manual.sh (fallback javac+d8+aapt2).
 set -euo pipefail
 cd "$(dirname "$0")"
-
 : "${JAVA_HOME:?defina JAVA_HOME (JDK 17)}"
 : "${ANDROID_SDK_ROOT:?defina ANDROID_SDK_ROOT}"
-BT="$ANDROID_SDK_ROOT/build-tools/34.0.0"
-export PATH="$JAVA_HOME/bin:$PATH"
-ANDROID_JAR="$ANDROID_SDK_ROOT/platforms/android-34/android.jar"
-OUT=build
-rm -rf "$OUT"
-mkdir -p "$OUT/classes" "$OUT/dex"
-
-"$BT/aapt2" compile --dir res -o "$OUT/res.zip"
-"$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$ANDROID_JAR" \
-  --manifest AndroidManifest.xml "$OUT/res.zip" \
-  --min-sdk-version 26 --target-sdk-version 34
-
-"$JAVA_HOME/bin/javac" -encoding UTF-8 -source 8 -target 8 -classpath "$ANDROID_JAR" \
-  -d "$OUT/classes" $(find src -name '*.java')
-"$BT/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" \
-  $(find "$OUT/classes" -name '*.class')
-(cd "$OUT/dex" && zip -q ../unsigned.apk classes.dex)
-
-"$BT/zipalign" -f 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
-
-if [[ -z "${KEYSTORE:-}" ]]; then
-  KEYSTORE="$OUT/debug.keystore"
-  KEYSTORE_PASS=android
-  KEY_PASS=android
-  "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$KEYSTORE" \
-    -storepass "$KEYSTORE_PASS" -keypass "$KEY_PASS" -alias debug \
-    -keyalg RSA -keysize 2048 -validity 3650 \
-    -dname "CN=PhotoHub Login Debug" >/dev/null 2>&1
-  echo "AVISO: APK assinado com chave de debug descartável."
-fi
-
-"$BT/apksigner" sign --ks "$KEYSTORE" \
-  --ks-pass "pass:$KEYSTORE_PASS" --key-pass "pass:$KEY_PASS" \
-  --out PhotoHub-Login.apk "$OUT/aligned.apk"
-"$BT/apksigner" verify --print-certs PhotoHub-Login.apk | head -3
-ls -lh PhotoHub-Login.apk
+export ANDROID_HOME="$ANDROID_SDK_ROOT"
+./gradlew assembleRelease
+ls -lh build/outputs/apk/release/*.apk

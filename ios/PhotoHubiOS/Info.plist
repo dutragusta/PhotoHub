@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Info.plist parcial: o xtool mescla estas chaves no Info.plist gerado. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>PhotoHub</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.2.10</string>
+	<key>CFBundleVersion</key>
+	<string>12</string>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>O PhotoHub usa a câmera só para escanear o QR de pareamento mostrado no Moto.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>O PhotoHub acessa suas fotos para enviar os originais que você selecionar para o Google Fotos e, depois da confirmação, apagar do iPhone se você pedir.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>O PhotoHub só mexe nas suas fotos para enviar os originais selecionados e, depois da confirmação no Google Fotos, apagar do iPhone se você pedir.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>O PhotoHub usa a rede local para controlar o servidor no Moto, enviar suas fotos para ele e hospedar o portal de convidados.</string>
+	<!-- ATS: exceção só para HTTP na rede local (Moto em 192.168.x.x).
+	     Internet continua exigindo HTTPS. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+</dict>
+</plist>

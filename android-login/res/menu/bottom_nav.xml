@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:id="@+id/tab_inicio" android:icon="@drawable/ic_home" android:title="Início" />
+    <item android:id="@+id/tab_links" android:icon="@drawable/ic_link" android:title="Links" />
+    <item android:id="@+id/tab_recebidos" android:icon="@drawable/ic_download" android:title="Recebidos" />
+    <item android:id="@+id/tab_backup" android:icon="@drawable/ic_cloud" android:title="Backup" />
+    <item android:id="@+id/tab_ajustes" android:icon="@drawable/ic_settings" android:title="Ajustes" />
+</menu>
