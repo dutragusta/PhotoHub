@@ -2,6 +2,18 @@
 
 Portal de recebimento privado por convite. O Node.js roda no Termux e usa SQLite integrado. O adaptador chama o gotohp-cli em Debian ARM64 via PRoot, que executa programas Linux no Android sem root. O pacote contém o código do PhotoHub. O CLI é um projeto independente baixado e compilado no aparelho.
 
+## Capturas de tela
+
+| Página do convidado | App Android (servidor) |
+| :---: | :---: |
+| <img src="docs/screenshots/01-pagina-do-convidado.jpg" alt="Página do convidado no navegador, sem app e sem login" width="260"> | <img src="docs/screenshots/02-app-android.jpg" alt="App Android na tela inicial, com o servidor ativo e a barra de navegação flutuante" width="260"> |
+| Quem recebe o link envia pelo navegador, sem app e sem login | O celular parado vira o servidor, com o status na tela inicial |
+
+| App iPhone | Ações ao deslizar um link |
+| :---: | :---: |
+| <img src="docs/screenshots/03-app-iphone.jpg" alt="App iPhone controlando o servidor e listando os links de convite" width="320"> | <img src="docs/screenshots/04-acoes-no-link.jpg" alt="Ações de compartilhar, QR code e excluir ao deslizar um link no iPhone" width="320"> |
+| Controle do servidor e dos links pelo iPhone | Compartilhar, QR code e excluir deslizando o link |
+
 ## Modo standalone: tudo no APK, sem Termux (2.7)
 
 A partir da versão 2.0, o app Android (`android-login/`) também roda o
