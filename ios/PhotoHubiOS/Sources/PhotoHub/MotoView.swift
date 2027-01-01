@@ -23,11 +23,18 @@ struct MotoView: View {
     @State private var pasteShareLink: AdminLink?
     @State private var pasteShareDraft = ""
     @State private var pasteShareError: String?
+    /// Convite sendo compartilhado pelo swipe.
+    @State private var shareInvite: ShareInviteItem?
+    /// Setinhas de recolher/expandir (lembradas entre aberturas).
+    @AppStorage("moto.recebidosExpandido") private var recebidosExpandido = true
+    @AppStorage("moto.dispositivosExpandido") private var dispositivosExpandido = true
 
-    init(store: PairingStore, isActive: Bool) {
+    init(store: PairingStore, isActive: Bool, popup: PopupCenter) {
         self.store = store
         self.isActive = isActive
-        _model = StateObject(wrappedValue: MotoViewModel(store: store))
+        let model = MotoViewModel(store: store)
+        model.popup = popup
+        _model = StateObject(wrappedValue: model)
     }
 
     var body: some View {
@@ -41,6 +48,10 @@ struct MotoView: View {
                 }
             }
             .navigationTitle("Moto")
+            // Opção 9 do reel: título grande que encolhe para inline
+            // ao rolar (comportamento nativo do NavigationStack/List),
+            // combinando com a tab bar que minimiza.
+            .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 if store.isPaired {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -61,13 +72,17 @@ struct MotoView: View {
         .sheet(isPresented: $showScanner) { scannerSheet }
         .sheet(isPresented: $showCreateLink) { createLinkSheet }
         .sheet(item: $qrLink) { link in inviteQRSheet(link) }
+        .sheet(item: $shareInvite) { item in
+            ShareSheet(items: [item.text])
+                .presentationDetents([.medium, .large])
+        }
         .sheet(item: $pasteShareLink) { link in pasteShareSheet(link) }
         .alert("Excluir link?", isPresented: Binding(
             get: { linkToDelete != nil },
             set: { if !$0 { linkToDelete = nil } }
         )) {
             Button("Excluir", role: .destructive) {
-                if let link = linkToDelete { Task { await model.deleteLink(link) } }
+                if let link = linkToDelete { model.scheduleDeleteLink(link) }
                 linkToDelete = nil
             }
             Button("Cancelar", role: .cancel) { linkToDelete = nil }
@@ -89,37 +104,45 @@ struct MotoView: View {
         } message: {
             Text("Como este aparelho aparece nos recebidos. Vazio volta ao nome detectado.")
         }
-        .confirmationDialog("Desligar o servidor?", isPresented: $confirmServerOff, titleVisibility: .visible) {
-            Button("Desligar servidor e túnel", role: .destructive) {
-                Task { await model.setServer(on: false) }
-            }
-            Button("Cancelar", role: .cancel) {}
-        } message: {
-            Text("O portal de convidados e o túnel param. O controle pelo iPhone continua na rede local, então dá para religar daqui.")
-        }
-        .confirmationDialog("Desligar o túnel?", isPresented: $confirmTunnelOff, titleVisibility: .visible) {
-            Button("Desligar", role: .destructive) {
-                Task { await model.setTunnel(on: false) }
-            }
-            Button("Desligar e religar em 30 min") {
-                Task { await model.setTunnel(on: false, restartAfterMinutes: 30) }
-            }
-            Button("Desligar e religar em 1 hora") {
-                Task { await model.setTunnel(on: false, restartAfterMinutes: 60) }
-            }
-            Button("Cancelar", role: .cancel) {}
-        } message: {
-            Text("Os links de convite param de abrir fora de casa até religar. O controle pelo iPhone continua pela rede local.")
-        }
-        .confirmationDialog("Desparear deste Moto?", isPresented: $confirmUnpair, titleVisibility: .visible) {
-            Button("Desparear", role: .destructive) {
-                model.stopPolling()
-                store.unpair()
-            }
-            Button("Cancelar", role: .cancel) {}
-        } message: {
-            Text("O token sai do Keychain deste iPhone. Para controlar de novo, escaneie o QR no Moto.")
-        }
+        // Confirmações em folha inferior nativa (UIAlertController
+        // .actionSheet): o confirmationDialog do SwiftUI no iOS 26
+        // vira popover de vidro ancorado no botão, cobrindo a lista
+        // (prints do Gustavo) — a folha inferior é o comportamento
+        // pedido, com as mesmas opções e textos.
+        .background(NativeActionSheet(
+            isPresented: $confirmServerOff,
+            title: "Desligar o servidor?",
+            message: "O portal de convidados e o túnel param. O controle pelo iPhone continua na rede local, então dá para religar daqui.",
+            actions: [
+                .init(title: "Desligar servidor e túnel", destructive: true) {
+                    Task { await model.setServer(on: false) }
+                },
+            ]))
+        .background(NativeActionSheet(
+            isPresented: $confirmTunnelOff,
+            title: "Desligar o túnel?",
+            message: "Os links de convite param de abrir fora de casa até religar. O controle pelo iPhone continua pela rede local.",
+            actions: [
+                .init(title: "Desligar", destructive: true) {
+                    Task { await model.setTunnel(on: false) }
+                },
+                .init(title: "Desligar e religar em 30 min") {
+                    Task { await model.setTunnel(on: false, restartAfterMinutes: 30) }
+                },
+                .init(title: "Desligar e religar em 1 hora") {
+                    Task { await model.setTunnel(on: false, restartAfterMinutes: 60) }
+                },
+            ]))
+        .background(NativeActionSheet(
+            isPresented: $confirmUnpair,
+            title: "Desparear deste Moto?",
+            message: "O token sai do Keychain deste iPhone. Para controlar de novo, escaneie o QR no Moto.",
+            actions: [
+                .init(title: "Desparear", destructive: true) {
+                    model.stopPolling()
+                    store.unpair()
+                },
+            ]))
         .onChange(of: isActive) { _, active in updatePolling(active: active) }
         .onChange(of: scenePhase) { _, _ in updatePolling(active: isActive) }
         .onChange(of: store.isPaired) { _, _ in updatePolling(active: isActive) }
@@ -215,21 +238,58 @@ struct MotoView: View {
 
     // MARK: - Conteúdo pareado
 
+    /// A aba pareada é um `List` nativo (correção 0.2.7): o swipe
+    /// customizado da 0.2.6 brigava com o ScrollView, deixava o
+    /// texto atravessar os círculos e a pílula da lixeira alargava
+    /// o card inteiro, deslocando a tela. Com List, o
+    /// `.swipeActions` do iOS 26 cuida do gesto, do recorte e da
+    /// animação (círculos/pílula no estilo Telefone), e a rolagem
+    /// vertical é a do sistema. As seções viram linhas na mesma
+    /// ordem e com o mesmo conteúdo de antes.
     private var pairedContent: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                if let error = model.errorMessage {
-                    errorCard(error)
-                }
-                statusCard
-                linksSection
-                jobsSection
-                devicesSection
+        List {
+            // Erro comum vira pop-up flutuante (paridade APK
+            // 2.10.14); só o pareamento recusado mantém card, pelo
+            // botão de escanear QR novo.
+            if model.pairingRejected, let error = model.errorMessage {
+                cardRow { errorCard(error) }
             }
-            .padding()
+            cardRow { statusCard }
+            linksHeaderRow
+            if model.links.isEmpty {
+                cardRow {
+                    Text(model.status == nil ? "Carregando…" : "Nenhum link ainda. Crie o primeiro para receber fotos.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(20)
+                        .glassEffect(.regular, in: .rect(cornerRadius: 28))
+                }
+            } else {
+                ForEach(model.links) { link in
+                    linkListRow(link)
+                }
+            }
+            cardRow { jobsSection }
+            cardRow { devicesSection }
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .contentMargins(.top, 8, for: .scrollContent)
         .scrollEdgeEffectStyle(.soft, for: .top)
         .refreshable { await model.refresh() }
+    }
+
+    /// Linha de card no List: sem fundo/separador do sistema (o
+    /// vidro é do próprio card) e com respiro igual ao layout
+    /// anterior em ScrollView (margem 16, espaçamento ~20).
+    private func cardRow<Content: View>(
+        @ViewBuilder _ content: () -> Content
+    ) -> some View {
+        content()
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
     }
 
     private func errorCard(_ message: String) -> some View {
@@ -293,23 +353,34 @@ struct MotoView: View {
                 infoRow("Espaço livre no Moto", Format.bytes(s.freeBytes))
                 infoRow("Fila", queueSummary(s.queue))
                 Divider()
+                // Par de botões iguais: metade da largura cada,
+                // mesma altura, uma linha só (antes "Desligar
+                // servidor" quebrava em duas linhas e desalinhava).
                 HStack(spacing: 12) {
                     if s.serverOn {
-                        Button("Desligar servidor", systemImage: "power") { confirmServerOff = true }
-                            .buttonStyle(.glass)
+                        Button { confirmServerOff = true } label: {
+                            equalButtonLabel("Desligar servidor", systemImage: "power")
+                        }
+                        .buttonStyle(.glass)
                     } else {
-                        Button("Ligar servidor", systemImage: "power") {
+                        Button {
                             Task { await model.setServer(on: true) }
+                        } label: {
+                            equalButtonLabel("Ligar servidor", systemImage: "power")
                         }
                         .buttonStyle(.glassProminent)
                         .tint(.green)
                     }
                     if s.tunnelOn || s.tunnelStarting {
-                        Button("Desligar túnel", systemImage: "globe") { confirmTunnelOff = true }
-                            .buttonStyle(.glass)
+                        Button { confirmTunnelOff = true } label: {
+                            equalButtonLabel("Desligar túnel", systemImage: "globe")
+                        }
+                        .buttonStyle(.glass)
                     } else {
-                        Button("Ligar túnel", systemImage: "globe") {
+                        Button {
                             Task { await model.setTunnel(on: true) }
+                        } label: {
+                            equalButtonLabel("Ligar túnel", systemImage: "globe")
                         }
                         .buttonStyle(.glassProminent)
                         .tint(.green)
@@ -325,6 +396,46 @@ struct MotoView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(20)
         .glassEffect(.regular, in: .rect(cornerRadius: 28))
+    }
+
+    /// Rótulo de botão que ocupa metade da linha: ícone + texto
+    /// centralizados, uma linha, encolhe a fonte antes de truncar.
+    private func equalButtonLabel(_ title: String, systemImage: String) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .frame(maxWidth: .infinity, minHeight: 28)
+    }
+
+    /// Cabeçalho de seção com setinha de recolher/expandir: toque
+    /// em qualquer lugar do cabeçalho alterna, chevron gira.
+    private func collapsibleHeader(
+        _ title: String, systemImage: String, count: Int,
+        expanded: Binding<Bool>
+    ) -> some View {
+        Button {
+            withAnimation(.snappy) { expanded.wrappedValue.toggle() }
+        } label: {
+            HStack(spacing: 8) {
+                Label(title, systemImage: systemImage)
+                    .font(.headline)
+                if !expanded.wrappedValue && count > 0 {
+                    Text("· \(count)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.down")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(expanded.wrappedValue ? 0 : -90))
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(expanded.wrappedValue
+            ? "Recolher \(title)" : "Mostrar \(title)")
     }
 
     private func tunnelTitle(_ s: AdminStatus) -> String {
@@ -380,30 +491,60 @@ struct MotoView: View {
 
     // MARK: - Links
 
-    private var linksSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Links de convite", systemImage: "link")
-                    .font(.headline)
-                Spacer()
-                Button("Novo link", systemImage: "plus") { showCreateLink = true }
-                    .buttonStyle(.glassProminent)
-                    .tint(.green)
-            }
-            if model.links.isEmpty {
-                Text(model.status == nil ? "Carregando…" : "Nenhum link ainda. Crie o primeiro para receber fotos.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(model.links) { link in
-                    linkRow(link)
-                    if link.id != model.links.last?.id { Divider() }
-                }
-            }
+    private var linksHeaderRow: some View {
+        HStack {
+            Label("Links de convite", systemImage: "link")
+                .font(.headline)
+            Spacer()
+            Button("Novo link", systemImage: "plus") { showCreateLink = true }
+                .buttonStyle(.glassProminent)
+                .tint(.green)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(20)
-        .glassEffect(.regular, in: .rect(cornerRadius: 28))
+        .padding(.horizontal, 4)
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 14, leading: 16, bottom: 2, trailing: 16))
+    }
+
+    /// Linha de link no List, cada uma no seu card de vidro, com o
+    /// swipe nativo do iOS 26: arrastar da direita para a esquerda
+    /// revela Compartilhar (verde), QR Code (azul) e Confirmar
+    /// (lixeira vermelha na extrema direita). Arrastar tudo e
+    /// soltar NÃO exclui (pedido do Gustavo, 01/01/2027): sem
+    /// full swipe, soltar só deixa as ações reveladas e excluir
+    /// exige tocar em Confirmar — aí entra o pop-up com Desfazer
+    /// por 10s. No `.swipeActions` a primeira ação declarada é a
+    /// da borda — por isso Confirmar vem primeiro no código e
+    /// aparece por último na tela. O menu "..." continua igual.
+    private func linkListRow(_ link: AdminLink) -> some View {
+        linkRow(link)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .glassEffect(.regular, in: .rect(cornerRadius: 24))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                Button(role: .destructive) {
+                    model.scheduleDeleteLink(link)
+                } label: {
+                    Label("Confirmar", systemImage: "trash")
+                }
+                .tint(.red)
+                Button {
+                    qrLink = link
+                } label: {
+                    Label("QR Code", systemImage: "qrcode")
+                }
+                .tint(.blue)
+                Button {
+                    shareInvite = ShareInviteItem(text: inviteUrl(link))
+                } label: {
+                    Label("Compartilhar", systemImage: "square.and.arrow.up")
+                }
+                .tint(.green)
+            }
     }
 
     /// Convite sempre com o host atual do túnel (ver InviteURL).
@@ -703,9 +844,12 @@ struct MotoView: View {
 
     private var jobsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("Recebidos", systemImage: "tray.and.arrow.down")
-                .font(.headline)
-            if model.jobs.isEmpty {
+            collapsibleHeader("Recebidos", systemImage: "tray.and.arrow.down",
+                              count: model.jobs.count,
+                              expanded: $recebidosExpandido)
+            if !recebidosExpandido {
+                EmptyView()
+            } else if model.jobs.isEmpty {
                 Text(model.status == nil ? "Carregando…" : "Nada recebido ainda.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -763,9 +907,12 @@ struct MotoView: View {
 
     private var devicesSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("Dispositivos", systemImage: "person.2")
-                .font(.headline)
-            if model.devices.isEmpty {
+            collapsibleHeader("Dispositivos", systemImage: "person.2",
+                              count: model.devices.count,
+                              expanded: $dispositivosExpandido)
+            if !dispositivosExpandido {
+                EmptyView()
+            } else if model.devices.isEmpty {
                 Text(model.status == nil ? "Carregando…" : "Nenhum dispositivo enviou ainda.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -840,5 +987,93 @@ struct CreateLinkView: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+/// Item da folha de compartilhamento do convite (swipe → Compartilhar).
+struct ShareInviteItem: Identifiable {
+    let id = UUID()
+    let text: String
+}
+
+/// Folha de compartilhamento do sistema para o texto do convite.
+struct ShareSheet: UIViewControllerRepresentable {
+    var items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+
+/// Folha inferior nativa do iOS (UIAlertController .actionSheet).
+/// Substitui o confirmationDialog do SwiftUI, que no iOS 26 é
+/// apresentado como popover de vidro ancorado no botão e cobre a
+/// lista. No iPhone o actionSheet sobe de baixo, padrão do sistema,
+/// com Cancelar separado. Opções/textos são os mesmos de antes.
+struct NativeActionSheet: UIViewControllerRepresentable {
+    struct Action {
+        var title: String
+        var destructive = false
+        var handler: () -> Void
+    }
+
+    @Binding var isPresented: Bool
+    var title: String
+    var message: String
+    var actions: [Action]
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        UIViewController()
+    }
+
+    func updateUIViewController(_ controller: UIViewController, context: Context) {
+        let coordinator = context.coordinator
+        if isPresented && coordinator.alert == nil {
+            DispatchQueue.main.async {
+                guard isPresented, coordinator.alert == nil,
+                      let presenter = Self.topViewController() else { return }
+                let alert = UIAlertController(
+                    title: title, message: message, preferredStyle: .actionSheet)
+                for action in actions {
+                    alert.addAction(UIAlertAction(
+                        title: action.title,
+                        style: action.destructive ? .destructive : .default
+                    ) { _ in
+                        coordinator.alert = nil
+                        isPresented = false
+                        action.handler()
+                    })
+                }
+                alert.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in
+                    coordinator.alert = nil
+                    isPresented = false
+                })
+                coordinator.alert = alert
+                presenter.present(alert, animated: true)
+            }
+        } else if !isPresented, let alert = coordinator.alert {
+            coordinator.alert = nil
+            alert.dismiss(animated: true)
+        }
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+        var top = scene?.keyWindow?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+
+    final class Coordinator {
+        weak var alert: UIAlertController?
     }
 }

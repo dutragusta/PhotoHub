@@ -91,6 +91,7 @@
  */
 package com.dutragusta.photohublogin;
 
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.PendingIntent;
 import android.content.ClipData;
@@ -118,11 +119,14 @@ import android.os.StatFs;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.text.Editable;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.view.ContextThemeWrapper;
 import android.view.Menu;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.DecelerateInterpolator;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
@@ -181,6 +185,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
@@ -210,8 +215,16 @@ extends AppCompatActivity {
     private static final int PICK_AUTO_FOLDER = 46;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private LinearLayout homeLayout;
+    private FrameLayout rootLayout;
     private final List<View> tabPages = new ArrayList<View>();
+    private final List<View> tabHeaders = new ArrayList<View>();
+    private final List<SpringAnimation> tabIconAnimations = new ArrayList<SpringAnimation>();
     private NavigationBarView navView;
+    private MaterialCardView navCard;
+    private final NavShrink navShrink = new NavShrink();
+    private boolean navShrunk;
+    private int navExpandedHeight;
+    private ValueAnimator navAnimator;
     private Chip serverChip;
     private LoadingIndicator tunnelLoading;
     private static final int[] TAB_IDS = new int[]{2131231179, 2131231180, 2131231181, 2131231178, 2131231177};
@@ -219,6 +232,15 @@ extends AppCompatActivity {
     private LinearLayout webLayout;
     private EditText passwordField;
     private TextView statusView;
+    // Pop-up de status flutuante acima da cápsula (estilo Snackbar M3):
+    // fila de mensagens, some sozinho ou ao tocar; erro importante fica
+    // até dispensar. Regras de duração/importância em StatusPopup.
+    private LinearLayout statusPopup;
+    private final ArrayDeque<String> statusQueue = new ArrayDeque<String>();
+    private boolean statusShowing;
+    private boolean statusInternalSet;
+    private String currentStatusMessage = "";
+    private final Runnable statusDismissRunnable = () -> this.dismissStatusPopup(true);
     private Button loginButton;
     private Button retryButton;
     private Button copyButton;
@@ -345,7 +367,7 @@ extends AppCompatActivity {
         }
         this.buildHome();
         this.buildWeb();
-        this.setContentView((View)this.homeLayout);
+        this.setContentView((View)this.rootLayout);
         this.getOnBackPressedDispatcher().addCallback((LifecycleOwner)this, new OnBackPressedCallback(true){
 
             public void handleOnBackPressed() {
@@ -520,19 +542,27 @@ extends AppCompatActivity {
         ScrollView scrollView;
         LinearLayout linearLayout2 = new LinearLayout((Context)this);
         linearLayout2.setOrientation(1);
-        linearLayout2.setPadding(this.dp(20), this.dp(26), this.dp(20), this.dp(36));
+        linearLayout2.setPadding(this.dp(20), this.dp(26), this.dp(20), this.dp(120));
         linearLayout2.setBackgroundColor(BG);
+        View header = null;
         if (string != null) {
-            linearLayout2.addView((View)this.display(string, 36.0f));
+            LinearLayout headerLayout = new LinearLayout((Context)this);
+            headerLayout.setOrientation(1);
+            headerLayout.addView((View)this.display(string, 36.0f));
             if (string2 != null) {
                 TextView textView = this.text(string2, 16.0f, false);
                 textView.setTextColor(MUTED);
                 textView.setPadding(0, 0, 0, this.dp(10));
-                linearLayout2.addView((View)textView);
+                headerLayout.addView((View)textView);
             }
+            linearLayout2.addView((View)headerLayout);
+            header = headerLayout;
         }
+        this.tabHeaders.add(header);
+        final int tabIndex = this.tabPages.size();
         scrollView = new ScrollView((Context)this);
         scrollView.setFillViewport(true);
+        scrollView.setOnScrollChangeListener((view, scrollX, scrollY, oldScrollX, oldScrollY) -> this.onTabScroll(tabIndex, scrollY, scrollY - oldScrollY));
         scrollView.addView((View)linearLayout2);
         scrollView.setVisibility(8);
         linearLayout.addView((View)scrollView, (ViewGroup.LayoutParams)new LinearLayout.LayoutParams(-1, 0, 1.0f));
@@ -543,6 +573,8 @@ extends AppCompatActivity {
     private void switchTab(int n) {
         boolean bl = this.navView != null && n != this.currentTab;
         this.currentTab = n;
+        this.navShrink.reset();
+        this.setNavShrunk(false);
         for (int i = 0; i < this.tabPages.size(); ++i) {
             this.tabPages.get(i).setVisibility(i == n ? 0 : 8);
         }
@@ -559,6 +591,258 @@ extends AppCompatActivity {
         }
         if (this.navView != null && n < TAB_IDS.length && this.navView.getSelectedItemId() != TAB_IDS[n]) {
             this.navView.setSelectedItemId(TAB_IDS[n]);
+        }
+        if (bl && n < TAB_IDS.length) {
+            this.animateTabIcon(n);
+        }
+    }
+
+    /**
+     * Rolagem de uma aba: alimenta a barra que encolhe (opção 1) e o título
+     * que encolhe (opção 9), da mesma fonte, sem gesto disputando.
+     */
+    private void onTabScroll(int tabIndex, int scrollY, int dy) {
+        this.applyTitleShrink(tabIndex, scrollY);
+        if (tabIndex == this.currentTab) {
+            this.setNavShrunk(this.navShrink.onScroll(scrollY, dy));
+        }
+    }
+
+    /**
+     * Título que encolhe (opção 9 do reel): escala e opacidade contínuas
+     * conforme a rolagem sai do topo, via transform — sem mudar o layout,
+     * então o conteúdo não pula. Volta ao tamanho cheio ao retornar ao topo.
+     */
+    private void applyTitleShrink(int tabIndex, int scrollY) {
+        if (tabIndex < 0 || tabIndex >= this.tabHeaders.size()) {
+            return;
+        }
+        View header = this.tabHeaders.get(tabIndex);
+        if (header == null) {
+            return;
+        }
+        float fraction = NavShrink.titleFraction(scrollY, this.dp(120));
+        float scale = NavShrink.titleScale(fraction);
+        header.setPivotX(0.0f);
+        header.setPivotY(0.0f);
+        header.setScaleX(scale);
+        header.setScaleY(scale);
+        header.setAlpha(NavShrink.titleAlpha(fraction));
+        header.setTranslationY(fraction * (float)this.dp(6));
+    }
+
+    /**
+     * Ícone que anima (opção 5 do reel): ao trocar de aba, o ícone da aba
+     * selecionada dá um pulso elástico curto (spring Material 3 Expressive).
+     * Respeita a redução de movimento do sistema (escala de animação zero).
+     */
+    private void animateTabIcon(int tabIndex) {
+        if (this.navView == null || !ValueAnimator.areAnimatorsEnabled()) {
+            return;
+        }
+        if (Settings.Global.getFloat(this.getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1.0f) == 0.0f) {
+            return;
+        }
+        this.navView.post(() -> {
+            for (SpringAnimation animation : this.tabIconAnimations) {
+                animation.cancel();
+            }
+            this.tabIconAnimations.clear();
+            View item = this.navView.findViewById(TAB_IDS[tabIndex]);
+            ImageView icon = MainActivity.findIconView(item);
+            if (icon == null) {
+                return;
+            }
+            icon.setScaleX(0.72f);
+            icon.setScaleY(0.72f);
+            for (FloatPropertyCompat property : new FloatPropertyCompat[]{(FloatPropertyCompat)DynamicAnimation.SCALE_X, (FloatPropertyCompat)DynamicAnimation.SCALE_Y}) {
+                SpringAnimation spring = new SpringAnimation((Object)icon, property, 1.0f);
+                spring.getSpring().setStiffness(520.0f);
+                spring.getSpring().setDampingRatio(0.55f);
+                spring.setStartVelocity(2.2f);
+                spring.start();
+                this.tabIconAnimations.add(spring);
+            }
+        });
+    }
+
+    private static ImageView findIconView(View view) {
+        if (view instanceof ImageView) {
+            return (ImageView)view;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup)view;
+            for (int i = 0; i < group.getChildCount(); ++i) {
+                ImageView found = MainActivity.findIconView(group.getChildAt(i));
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Encolhe/expande a barra de menu inferior ao rolar (opção 1 do reel
+     * "10 barras de menu que não parecem feitas por IA"). Encolhida, a barra
+     * vira pílula compacta centralizada: mais baixa, mais estreita (margens
+     * laterais maiores), ícones menores e sem rótulos — como a tab bar
+     * minimizada do iOS. Expandida, volta ao tamanho e aos rótulos de sempre.
+     */
+    private void setNavShrunk(boolean shrunk) {
+        if (this.navCard == null || this.navView == null || shrunk == this.navShrunk) {
+            return;
+        }
+        this.navShrunk = shrunk;
+        // LABEL_VISIBILITY_UNLABELED = 2 (só ícones), LABELED = 1.
+        // O valor 3 não existe: os rótulos ficavam visíveis e cortados
+        // pela altura menor (defeito visto no Moto em 01/01/2027).
+        this.navView.setLabelVisibilityMode(shrunk ? 2 : 1);
+        int fromHeight = this.navCard.getHeight();
+        int expanded = this.navExpandedHeight > 0 ? this.navExpandedHeight : fromHeight;
+        // Expandida a barra mede ~64dp neste aparelho: alvo de 64dp não
+        // encolhia nada, só os rótulos sumiam. Encolhida: 52dp de altura,
+        // margens laterais de 56dp (pílula estreita centralizada) e ícones
+        // de 20dp, tudo animado junto para o encolhimento ser óbvio.
+        int toHeight = shrunk ? this.dp(52) : expanded;
+        FrameLayout.LayoutParams current = (FrameLayout.LayoutParams)this.navCard.getLayoutParams();
+        int fromMargin = current.leftMargin;
+        int toMargin = shrunk ? this.dp(56) : this.dp(16);
+        // Largura explícita animada: com MATCH_PARENT a margem lateral não
+        // estreitou a barra no aparelho (validado em 01/01/2027).
+        int parentWidth = this.homeLayout != null ? this.homeLayout.getWidth() : 0;
+        int fromWidth = this.navCard.getWidth();
+        int toWidth = parentWidth > 0 ? parentWidth - 2 * toMargin : fromWidth;
+        int fromBottom = current.bottomMargin;
+        int toBottom = shrunk ? this.dp(18) : this.dp(14);
+        int fromIcon = this.navView.getItemIconSize();
+        int toIcon = shrunk ? this.dp(20) : this.dp(24);
+        if (this.navAnimator != null) {
+            this.navAnimator.cancel();
+        }
+        if (fromHeight <= 0) {
+            return;
+        }
+        ValueAnimator animator = ValueAnimator.ofFloat(0.0f, 1.0f);
+        animator.setDuration(260L);
+        animator.setInterpolator(new DecelerateInterpolator());
+        animator.addUpdateListener(valueAnimator -> {
+            float fraction = ((Float)valueAnimator.getAnimatedValue()).floatValue();
+            FrameLayout.LayoutParams layoutParams = (FrameLayout.LayoutParams)this.navCard.getLayoutParams();
+            layoutParams.height = Math.round(fromHeight + (toHeight - fromHeight) * fraction);
+            layoutParams.width = Math.round(fromWidth + (toWidth - fromWidth) * fraction);
+            layoutParams.gravity = 81; // BOTTOM | CENTER_HORIZONTAL
+            int margin = Math.round(fromMargin + (toMargin - fromMargin) * fraction);
+            layoutParams.leftMargin = margin;
+            layoutParams.rightMargin = margin;
+            layoutParams.bottomMargin = Math.round(fromBottom + (toBottom - fromBottom) * fraction);
+            this.navCard.setLayoutParams(layoutParams);
+            this.navView.setItemIconSize(Math.round(fromIcon + (toIcon - fromIcon) * fraction));
+            // O pop-up de status acompanha a cápsula ao encolher/expandir.
+            if (this.statusShowing) {
+                FrameLayout.LayoutParams popupParams = (FrameLayout.LayoutParams)this.statusPopup.getLayoutParams();
+                popupParams.bottomMargin = layoutParams.bottomMargin + layoutParams.height + this.dp(10);
+                this.statusPopup.setLayoutParams((ViewGroup.LayoutParams)popupParams);
+            }
+        });
+        animator.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(android.animation.Animator animation) {
+                if (!MainActivity.this.navShrunk) {
+                    ViewGroup.LayoutParams layoutParams = MainActivity.this.navCard.getLayoutParams();
+                    layoutParams.height = -2;
+                    MainActivity.this.navCard.setLayoutParams(layoutParams);
+                }
+            }
+        });
+        this.navAnimator = animator;
+        animator.start();
+    }
+
+    /**
+     * Enfileira uma mensagem de status para o pop-up acima da cápsula.
+     * Se nada estiver na tela, mostra já; senão espera a vez (a atual não
+     * é cortada no meio). Repetição da mensagem visível é ignorada.
+     */
+    private void enqueueStatusMessage(String message) {
+        if (this.statusPopup == null || message == null || message.trim().isEmpty()) {
+            return;
+        }
+        if (this.statusShowing && message.equals(this.currentStatusMessage)) {
+            return;
+        }
+        if (!this.statusQueue.contains(message)) {
+            this.statusQueue.addLast(message);
+        }
+        if (!this.statusShowing) {
+            this.showNextStatusPopup();
+        }
+    }
+
+    private void showNextStatusPopup() {
+        String message = this.statusQueue.pollFirst();
+        if (message == null || this.statusPopup == null) {
+            this.statusShowing = false;
+            return;
+        }
+        this.statusShowing = true;
+        this.currentStatusMessage = message;
+        this.statusInternalSet = true;
+        this.statusView.setText((CharSequence)message);
+        this.statusInternalSet = false;
+        this.updateStatusPopupPosition();
+        this.statusPopup.animate().cancel();
+        this.statusPopup.setVisibility(0);
+        this.statusPopup.setAlpha(0.0f);
+        this.statusPopup.setTranslationY((float)this.dp(16));
+        this.statusPopup.animate().alpha(1.0f).translationY(0.0f)
+            .setDuration(240L).setInterpolator(new DecelerateInterpolator()).start();
+        this.handler.removeCallbacks(this.statusDismissRunnable);
+        long duration = StatusPopup.durationMs(message);
+        if (duration > 0L) {
+            this.handler.postDelayed(this.statusDismissRunnable, duration);
+        }
+    }
+
+    /** Dispensa o pop-up atual (toque, × ou tempo esgotado) e mostra o próximo da fila. */
+    private void dismissStatusPopup(boolean animate) {
+        if (!this.statusShowing || this.statusPopup == null) {
+            return;
+        }
+        this.handler.removeCallbacks(this.statusDismissRunnable);
+        this.statusShowing = false;
+        if (!animate || this.statusPopup.getVisibility() != 0) {
+            this.statusPopup.setVisibility(8);
+            this.showNextStatusPopup();
+            return;
+        }
+        this.statusPopup.animate().cancel();
+        this.statusPopup.animate().alpha(0.0f).translationY((float)this.dp(12))
+            .setDuration(200L).setInterpolator(new DecelerateInterpolator())
+            .withEndAction(() -> {
+                this.statusPopup.setVisibility(8);
+                this.statusPopup.setAlpha(1.0f);
+                this.statusPopup.setTranslationY(0.0f);
+                this.showNextStatusPopup();
+            }).start();
+    }
+
+    /**
+     * Mantém o pop-up logo acima da cápsula, acompanhando a altura dela
+     * (expandida ou encolhida), sem cobri-la.
+     */
+    private void updateStatusPopupPosition() {
+        if (this.statusPopup == null || this.navCard == null) {
+            return;
+        }
+        FrameLayout.LayoutParams navParams = (FrameLayout.LayoutParams)this.navCard.getLayoutParams();
+        int navHeight = this.navCard.getHeight() > 0 ? this.navCard.getHeight()
+            : (this.navExpandedHeight > 0 ? this.navExpandedHeight : this.dp(64));
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams)this.statusPopup.getLayoutParams();
+        int bottom = navParams.bottomMargin + navHeight + this.dp(10);
+        if (params.bottomMargin != bottom) {
+            params.bottomMargin = bottom;
+            this.statusPopup.setLayoutParams((ViewGroup.LayoutParams)params);
         }
     }
 
@@ -588,6 +872,7 @@ extends AppCompatActivity {
         this.profileAvatar.setOnClickListener(view -> this.openProfile());
         linearLayout2.addView((View)this.profileAvatar);
         linearLayout.addView((View)linearLayout2);
+        this.tabHeaders.set(0, (View)linearLayout3);
         this.sectionTitle(linearLayout, "Servidor");
         LinearLayout linearLayout4 = this.card(linearLayout, PRIMARY_CONTAINER, 36, 36, 36, 14);
         linearLayout4.setPadding(this.dp(22), this.dp(20), this.dp(22), this.dp(20));
@@ -668,16 +953,62 @@ extends AppCompatActivity {
         LinearLayout linearLayout11 = this.tabPage(this.homeLayout, "Perfil", "Conta Google conectada ao PhotoHub");
         this.buildProfileSection(linearLayout11);
         this.applyTheme((View)linearLayout11);
+        // Pop-up de status flutuante acima da cápsula (estilo Snackbar do
+        // Material 3): superfície escura, cantos arredondados, sombra,
+        // entra/sai com animação, some sozinho após alguns segundos (erro
+        // importante fica até tocar), fila se vierem várias mensagens e
+        // nunca empurra o conteúdo nem cobre a cápsula. Os textos e
+        // gatilhos continuam os mesmos: quem chama statusView.setText(...)
+        // só enfileira a mensagem; a apresentação é do pop-up.
         this.statusView = this.text("", 15.0f, false);
-        this.statusView.setTextColor(ON_PRIMARY_CONTAINER);
+        this.statusView.setTextColor(Color.WHITE);
         this.statusView.setMaxLines(6);
         this.statusView.setEllipsize(TextUtils.TruncateAt.END);
-        this.statusView.setPadding(this.dp(18), this.dp(10), this.dp(18), this.dp(10));
-        this.statusView.setBackground((Drawable)this.rounded(PRIMARY_CONTAINER, 0, 24));
-        LinearLayout.LayoutParams layoutParams = new LinearLayout.LayoutParams(-1, -2);
-        layoutParams.setMargins(this.dp(16), this.dp(4), this.dp(16), this.dp(2));
-        this.statusView.setLayoutParams((ViewGroup.LayoutParams)layoutParams);
-        this.homeLayout.addView((View)this.statusView);
+        this.statusView.setPadding(this.dp(18), this.dp(12), this.dp(6), this.dp(12));
+        this.statusView.setLayoutParams((ViewGroup.LayoutParams)new LinearLayout.LayoutParams(0, -2, 1.0f));
+        TextView statusClose = this.text("\u00d7", 20.0f, true);
+        statusClose.setTextColor(Color.WHITE);
+        statusClose.setGravity(17);
+        statusClose.setContentDescription((CharSequence)"Fechar mensagem");
+        statusClose.setPadding(this.dp(10), this.dp(8), this.dp(14), this.dp(8));
+        statusClose.setOnClickListener(view -> this.dismissStatusPopup(true));
+        this.statusPopup = new LinearLayout((Context)this);
+        this.statusPopup.setOrientation(0);
+        this.statusPopup.setGravity(16); // CENTER_VERTICAL
+        this.statusPopup.setBackground((Drawable)this.rounded(Color.rgb(24, 38, 28), 0, 20));
+        this.statusPopup.setElevation((float)this.dp(10));
+        this.statusPopup.addView((View)this.statusView);
+        this.statusPopup.addView((View)statusClose);
+        FrameLayout.LayoutParams layoutParams = new FrameLayout.LayoutParams(-1, -2);
+        layoutParams.gravity = 80; // BOTTOM
+        layoutParams.setMargins(this.dp(16), this.dp(4), this.dp(16), this.dp(96));
+        this.statusPopup.setLayoutParams((ViewGroup.LayoutParams)layoutParams);
+        this.statusPopup.setVisibility(8);
+        this.statusPopup.setOnClickListener(view -> this.dismissStatusPopup(true));
+        this.statusView.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence cs, int a, int b, int c) {}
+            public void onTextChanged(CharSequence cs, int a, int b, int c) {}
+            public void afterTextChanged(Editable e) {
+                if (MainActivity.this.statusInternalSet) {
+                    return;
+                }
+                String message = e == null ? "" : e.toString().trim();
+                if (message.isEmpty()) {
+                    return;
+                }
+                // O setText externo já trocou o texto na tela: se outra
+                // mensagem está visível, restaura a atual e enfileira a
+                // nova para não cortar a leitura no meio.
+                if (MainActivity.this.statusShowing
+                        && !message.equals(MainActivity.this.currentStatusMessage)) {
+                    MainActivity.this.statusInternalSet = true;
+                    MainActivity.this.statusView.setText(
+                        (CharSequence)MainActivity.this.currentStatusMessage);
+                    MainActivity.this.statusInternalSet = false;
+                }
+                MainActivity.this.enqueueStatusMessage(message);
+            }
+        });
         this.navView = new BottomNavigationView((Context)this);
         this.navView.inflateMenu(2131558400);
         this.navView.setBackgroundColor(0);
@@ -703,10 +1034,24 @@ extends AppCompatActivity {
         materialCardView.setCardElevation((float)this.dp(8));
         materialCardView.setClipToPadding(false);
         materialCardView.addView((View)this.navView);
-        LinearLayout.LayoutParams layoutParams2 = new LinearLayout.LayoutParams(-1, -2);
+        FrameLayout.LayoutParams layoutParams2 = new FrameLayout.LayoutParams(-1, -2);
+        layoutParams2.gravity = 81; // BOTTOM | CENTER_HORIZONTAL
         layoutParams2.setMargins(this.dp(16), this.dp(6), this.dp(16), this.dp(14));
         materialCardView.setLayoutParams((ViewGroup.LayoutParams)layoutParams2);
-        this.homeLayout.addView((View)materialCardView);
+        this.navCard = materialCardView;
+        // Cápsula flutuante de verdade: raiz transparente em sobreposição,
+        // conteúdo da aba rolando atrás e ao redor da cápsula (sem faixa
+        // opaca reservada atrás dela). Só a cápsula tem fundo.
+        this.rootLayout = new FrameLayout((Context)this);
+        this.rootLayout.setBackgroundColor(0);
+        this.rootLayout.addView((View)this.homeLayout, (ViewGroup.LayoutParams)new FrameLayout.LayoutParams(-1, -1));
+        this.rootLayout.addView((View)this.statusPopup);
+        this.rootLayout.addView((View)materialCardView);
+        materialCardView.post(() -> {
+            if (materialCardView.getHeight() > 0) {
+                this.navExpandedHeight = materialCardView.getHeight();
+            }
+        });
         this.switchTab(0);
     }
 
@@ -829,7 +1174,7 @@ extends AppCompatActivity {
     }
 
     private void showHome(String string) {
-        this.setContentView((View)this.homeLayout);
+        this.setContentView((View)this.rootLayout);
         this.loginButton.setEnabled(true);
         if (string != null) {
             this.statusView.setText((CharSequence)string);
@@ -3220,6 +3565,7 @@ extends AppCompatActivity {
     }
 
     protected void onDestroy() {
+        this.handler.removeCallbacks(this.statusDismissRunnable);
         this.stopCapture();
         if (this.webView != null) {
             this.webView.destroy();

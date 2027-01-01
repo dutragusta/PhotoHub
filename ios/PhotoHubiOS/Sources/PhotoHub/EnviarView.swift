@@ -8,6 +8,7 @@ import UIKit
 struct EnviarView: View {
     @ObservedObject var store: PairingStore
     var goToMoto: () -> Void
+    var popup: PopupCenter
     @StateObject private var manager: UploadManager
     @State private var pickerSelection: [PhotosPickerItem] = []
     @State private var showPicker = false
@@ -17,9 +18,10 @@ struct EnviarView: View {
     // (print da Fase 0, 30/12/2026 — correção preservada).
     private let darkGreen = Color(red: 0.02, green: 0.35, blue: 0.16)
 
-    init(store: PairingStore, goToMoto: @escaping () -> Void) {
+    init(store: PairingStore, goToMoto: @escaping () -> Void, popup: PopupCenter) {
         self.store = store
         self.goToMoto = goToMoto
+        self.popup = popup
         _manager = StateObject(wrappedValue: UploadManager(store: store))
     }
 
@@ -34,6 +36,10 @@ struct EnviarView: View {
                 }
             }
             .navigationTitle("Enviar")
+            // Opção 9 do reel: título grande que encolhe para inline
+            // ao rolar (comportamento nativo do NavigationStack),
+            // combinando com a tab bar que minimiza.
+            .navigationBarTitleDisplayMode(.large)
         }
         .photosPicker(
             isPresented: $showPicker,
@@ -47,6 +53,17 @@ struct EnviarView: View {
             let chosen = newValue
             pickerSelection = []
             Task { await manager.add(pickerItems: chosen) }
+        }
+        // Erro vira pop-up flutuante persistente (paridade APK
+        // 2.10.14); o texto inline continua como registro na tela.
+        .onChange(of: manager.deleteError) { _, message in
+            if let message { popup.showError(message) }
+        }
+        .onChange(of: manager.destinationError) { _, message in
+            if let message { popup.showError(message) }
+        }
+        .onChange(of: photoAccessMessage) { _, message in
+            if let message { popup.showError(message) }
         }
         .onChange(of: manager.isBusy) { _, busy in
             UIApplication.shared.isIdleTimerDisabled = busy
@@ -218,19 +235,30 @@ struct EnviarView: View {
     private var footerButtons: some View {
         HStack(spacing: 12) {
             if !manager.savedItems.isEmpty {
-                Button("Apagar salvos do iPhone (\(manager.savedItems.count))", systemImage: "trash") {
+                Button {
                     Task {
                         await manager.deleteFromPhone(
                             itemIds: manager.savedItems.map { $0.id })
                     }
+                } label: {
+                    Label("Apagar salvos do iPhone (\(manager.savedItems.count))",
+                          systemImage: "trash")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .frame(maxWidth: .infinity, minHeight: 28)
                 }
                 .buttonStyle(.glassProminent)
                 .tint(.green)
                 .disabled(!manager.deletingIds.isEmpty)
             }
             if manager.items.contains(where: { $0.isFinished }) {
-                Button("Limpar lista", systemImage: "eraser") {
+                Button {
                     manager.clearFinished()
+                } label: {
+                    Label("Limpar lista", systemImage: "eraser")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .frame(maxWidth: .infinity, minHeight: 28)
                 }
                 .buttonStyle(.glass)
             }

@@ -6,7 +6,19 @@ final class MotoViewModel: ObservableObject {
     @Published var links: [AdminLink] = []
     @Published var jobs: [AdminJob] = []
     @Published var devices: [AdminDevice] = []
-    @Published var errorMessage: String?
+    @Published var errorMessage: String? {
+        didSet {
+            // Erro vira pop-up flutuante persistente (paridade APK
+            // 2.10.14); quando o polling volta a carregar, sai.
+            if let errorMessage {
+                popup?.showError(errorMessage)
+            } else {
+                popup?.dismissError()
+            }
+        }
+    }
+    /// Pop-up de mensagens (injetado pela ContentView).
+    weak var popup: PopupCenter?
     @Published var pairingRejected = false
     /// Houve contato com o Moto na última atualização (alguma seção
     /// carregou) — o banner não diz "Sem contato" nesse caso.
@@ -16,6 +28,12 @@ final class MotoViewModel: ObservableObject {
 
     private let store: PairingStore
     private var pollTask: Task<Void, Never>?
+    /// Exclusão adiada com desfazer (10s): a linha sai na hora, o
+    /// polling não a traz de volta, e a API só é chamada no fim
+    /// da janela — ou na hora, se outro link for excluído antes.
+    private var deletionQueue = DeferredDeletionQueue()
+    private var pendingDeletion: (link: AdminLink, index: Int)?
+    private var deletionTask: Task<Void, Never>?
 
     init(store: PairingStore) {
         self.store = store
@@ -73,7 +91,10 @@ final class MotoViewModel: ObservableObject {
                 anySuccess = true
                 switch section {
                 case "status": status = value as? AdminStatus
-                case "links": links = value as? [AdminLink] ?? links
+                case "links":
+                    if let fetched = value as? [AdminLink] {
+                        links = fetched.filter { !deletionQueue.isPending($0.id) }
+                    }
                 case "recebidos": jobs = value as? [AdminJob] ?? jobs
                 case "dispositivos": devices = value as? [AdminDevice] ?? devices
                 default: break
@@ -109,6 +130,7 @@ final class MotoViewModel: ObservableObject {
 
     private func run(
         _ stage: String,
+        success: String? = nil,
         _ action: @escaping (AdminClient) async throws -> Void
     ) async {
         guard let client, !busyAction else { return }
@@ -117,6 +139,7 @@ final class MotoViewModel: ObservableObject {
         do {
             try await action(client)
             errorMessage = nil
+            if let success { popup?.showInfo(success) }
             await refresh()
         } catch let error as PhotoHubError {
             if error == .unauthorized { pairingRejected = true }
@@ -127,13 +150,15 @@ final class MotoViewModel: ObservableObject {
     }
 
     func setServer(on: Bool) async {
-        await run(on ? "Ligando o servidor" : "Desligando o servidor") {
+        await run(on ? "Ligando o servidor" : "Desligando o servidor",
+                  success: on ? "Servidor ligado" : "Servidor desligado") {
             client in _ = try await client.setServer(on: on)
         }
     }
 
     func setTunnel(on: Bool, restartAfterMinutes: Int? = nil) async {
-        await run(on ? "Ligando o túnel" : "Desligando o túnel") { client in
+        await run(on ? "Ligando o túnel" : "Desligando o túnel",
+                  success: on ? "Ligando o túnel…" : "Túnel desligado") { client in
             _ = try await client.setTunnel(on: on, restartAfterMinutes: restartAfterMinutes)
         }
         // A URL do túnel aparece em segundos: acelera as próximas leituras.
@@ -202,14 +227,79 @@ final class MotoViewModel: ObservableObject {
     }
 
     func setLinkActive(_ link: AdminLink, active: Bool) async {
-        await run(active ? "Reativando o link" : "Encerrando o link") {
+        await run(active ? "Reativando o link" : "Encerrando o link",
+                  success: active ? "Link reativado" : "Link encerrado") {
             client in _ = try await client.patchLink(id: link.id, body: ["active": active])
         }
     }
 
-    func deleteLink(_ link: AdminLink) async {
-        await run("Excluindo o link") { client in
+    /// Confirmar a exclusão (swipe → Confirmar, ou menu): a linha
+    /// some e aparece "Link excluído" com Desfazer por 10s. A
+    /// exclusão de verdade na API só acontece no fim da janela;
+    /// desfazer cancela e a linha volta na posição original.
+    /// Excluir outro link nesse meio-tempo confirma o anterior
+    /// na hora, sem perder nenhum dos dois.
+    func scheduleDeleteLink(_ link: AdminLink) {
+        guard client != nil, !deletionQueue.isPending(link.id) else { return }
+        let index = links.firstIndex(where: { $0.id == link.id }) ?? links.count
+        if let previousID = deletionQueue.schedule(link.id),
+           let previous = pendingDeletion, previous.link.id == previousID {
+            deletionTask?.cancel()
+            Task { await commitDelete(previous.link, index: previous.index) }
+        }
+        pendingDeletion = (link, index)
+        links.removeAll { $0.id == link.id }
+        popup?.showUndo(
+            text: "Link excluído",
+            seconds: PopupTiming.undoWindowSeconds
+        ) { [weak self] in
+            self?.undoDeleteLink(link)
+        }
+        deletionTask?.cancel()
+        deletionTask = Task { [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64(PopupTiming.undoWindowSeconds) * 1_000_000_000)
+            guard !Task.isCancelled, let self,
+                  self.deletionQueue.expire(link.id) else { return }
+            self.pendingDeletion = nil
+            await self.commitDelete(link, index: index)
+        }
+    }
+
+    private func undoDeleteLink(_ link: AdminLink) {
+        guard deletionQueue.undo(link.id) else { return }
+        deletionTask?.cancel()
+        deletionTask = nil
+        let index = pendingDeletion?.index ?? links.count
+        pendingDeletion = nil
+        if !links.contains(where: { $0.id == link.id }) {
+            links.insert(link, at: min(index, links.count))
+        }
+        popup?.showInfo("Exclusão desfeita")
+    }
+
+    /// Exclusão de verdade na API. Se falhar, a linha volta à
+    /// posição original e o erro aparece no pop-up persistente.
+    private func commitDelete(_ link: AdminLink, index: Int) async {
+        guard let client else { return }
+        do {
             try await client.deleteLink(id: link.id)
+            errorMessage = nil
+            await refresh()
+        } catch let error as PhotoHubError {
+            restore(link, index: index)
+            if error == .unauthorized { pairingRejected = true }
+            errorMessage = error.withStage("Excluindo o link").message
+        } catch {
+            restore(link, index: index)
+            errorMessage = PhotoHubError.unreachable
+                .withStage("Excluindo o link").message
+        }
+    }
+
+    private func restore(_ link: AdminLink, index: Int) {
+        if !links.contains(where: { $0.id == link.id }) {
+            links.insert(link, at: min(index, links.count))
         }
     }
 

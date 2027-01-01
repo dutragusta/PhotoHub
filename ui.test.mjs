@@ -375,3 +375,16 @@ test('Portal unshared: sem botão 404, texto discreto; público mostra botão',a
  assert.match(textOf(box),/sem consumir sua cota/)
  assert.match(textOf(box),/Envie por esta página/)
 })
+
+test('Portal abre em navegador real (com document.fonts) — regressão 2.10.15',async()=>{
+ // Safari/Chrome têm document.fonts; o else do portal não pode
+ // depender disso, senão a página fica só com o cabeçalho.
+ const {ids}=portalCtx({documentExtra:{fonts:{ready:Promise.resolve()}},fetchImpl:async(url)=>{
+  if(url==='/info')return Response.json({title:'maceió',album:'maceió',shareUrl:'',albumShareUrl:'https://photos.app.goo.gl/abc123',albumState:'ready',chunk:4})
+  return Response.json({off:8,size:8,state:'confirmado',album:'maceió',note:''})
+ }})
+ await settle()
+ assert.equal(ids.portal.hidden,false,'portal visível com document.fonts presente')
+ assert.equal(ids.event.textContent,'maceió','título do álbum preenchido')
+ assert.equal(ids.loading.hidden,true,'carregando some após abrir')
+})

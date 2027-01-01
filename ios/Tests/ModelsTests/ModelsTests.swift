@@ -399,4 +399,57 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(links[3].albumPresentation,
                        .unshared(ownerUrl: "https://photos.google.com/album/AF1QipPrivado"))
     }
+
+    // MARK: - Exclusão adiada com desfazer + pop-up (0.2.10)
+
+    func testExclusaoAdiadaDesfazerCancela() {
+        var queue = DeferredDeletionQueue()
+        XCTAssertNil(queue.schedule("a"))
+        XCTAssertTrue(queue.isPending("a"))
+        XCTAssertTrue(queue.undo("a"))
+        XCTAssertFalse(queue.isPending)
+        // Janela vencida depois do desfazer não exclui.
+        XCTAssertFalse(queue.expire("a"))
+    }
+
+    func testExclusaoAdiadaExpiraConfirmaUmaVez() {
+        var queue = DeferredDeletionQueue()
+        XCTAssertNil(queue.schedule("a"))
+        XCTAssertTrue(queue.expire("a"))
+        XCTAssertFalse(queue.expire("a"))
+        XCTAssertFalse(queue.undo("a"))
+    }
+
+    func testExcluirOutroConfirmaAnteriorNaHora() {
+        var queue = DeferredDeletionQueue()
+        XCTAssertNil(queue.schedule("a"))
+        // Segundo link no meio da janela: o anterior confirma já.
+        XCTAssertEqual(queue.schedule("b"), "a")
+        XCTAssertTrue(queue.isPending("b"))
+        XCTAssertFalse(queue.isPending("a"))
+        // Desfazer só vale para o pendente atual.
+        XCTAssertFalse(queue.undo("a"))
+        XCTAssertTrue(queue.undo("b"))
+    }
+
+    func testReagendarMesmoLinkNaoConfirmaEleMesmo() {
+        var queue = DeferredDeletionQueue()
+        XCTAssertNil(queue.schedule("a"))
+        XCTAssertNil(queue.schedule("a"))
+        XCTAssertTrue(queue.isPending("a"))
+    }
+
+    func testPopupTiming() {
+        XCTAssertEqual(PopupTiming.undoWindowSeconds, 10)
+        // Erro persistente nunca some sozinho.
+        XCTAssertNil(PopupTiming.autoDismissSeconds(
+            text: "Sem contato com o Moto", persistent: true))
+        // Mensagem comum: entre 4 e 10s, proporcional ao texto.
+        let short = PopupTiming.autoDismissSeconds(text: "Ok", persistent: false)!
+        let long = PopupTiming.autoDismissSeconds(
+            text: String(repeating: "x", count: 500), persistent: false)!
+        XCTAssertGreaterThanOrEqual(short, 4)
+        XCTAssertEqual(long, 10)
+        XCTAssertLessThan(short, long)
+    }
 }

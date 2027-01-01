@@ -15,8 +15,8 @@ android {
         applicationId 'com.dutragusta.photohublogin'
         minSdk 26
         targetSdk 34
-        versionCode 28
-        versionName '2.10.8'
+        versionCode 36
+        versionName '2.10.16'
     }
 
     // Estrutura histórica do projeto (sem mover arquivos):

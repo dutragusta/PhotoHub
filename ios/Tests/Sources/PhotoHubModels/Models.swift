@@ -601,3 +601,55 @@ enum DeleteGate {
         }
     }
 }
+
+/// Pop-up flutuante de mensagens (paridade com o APK 2.10.14):
+/// lógica pura de tempo — mensagem comum some sozinha com tempo
+/// proporcional ao texto; erro fica até dispensar.
+enum PopupTiming {
+    /// Janela para desfazer a exclusão de link (pedido do Gustavo).
+    static let undoWindowSeconds = 10
+
+    /// Segundos até sumir sozinho, ou nil se fica até dispensar.
+    static func autoDismissSeconds(text: String, persistent: Bool) -> Double? {
+        if persistent { return nil }
+        // 4s base + leitura, teto de 10s (igual ao Android).
+        return min(10, max(4, 3 + Double(text.count) / 25))
+    }
+}
+
+/// Exclusão adiada com desfazer: confirmar no swipe tira a linha
+/// da lista, mas a exclusão de verdade na API só acontece ao fim
+/// da janela. Desfazer dentro da janela cancela. Excluir outro
+/// link no meio-tempo confirma o anterior na hora (fila de um),
+/// sem perder nenhum dos dois. Lógica pura/testável; o relógio e
+/// a chamada de API ficam no view model.
+struct DeferredDeletionQueue {
+    private(set) var pendingID: String?
+
+    var isPending: Bool { pendingID != nil }
+
+    func isPending(_ id: String) -> Bool { pendingID == id }
+
+    /// Agenda a exclusão de `id`. Retorna o id anterior que deve
+    /// ser confirmado imediatamente, se havia outro pendente.
+    mutating func schedule(_ id: String) -> String? {
+        let previous = pendingID == id ? nil : pendingID
+        pendingID = id
+        return previous
+    }
+
+    /// Desfazer: cancela se `id` é o pendente. True se cancelou.
+    mutating func undo(_ id: String) -> Bool {
+        guard pendingID == id else { return false }
+        pendingID = nil
+        return true
+    }
+
+    /// Janela vencida: confirma se `id` ainda é o pendente.
+    /// True se deve excluir de verdade agora.
+    mutating func expire(_ id: String) -> Bool {
+        guard pendingID == id else { return false }
+        pendingID = nil
+        return true
+    }
+}

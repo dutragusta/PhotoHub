@@ -4,7 +4,7 @@ let key=sessionStorage.keyPH||'',page=0
 function el(tag,text,cls=''){
  const node=document.createElement(tag);node.textContent=text;node.className=cls;return node
 }
-function error(e){$('error').textContent=e.message||String(e)}
+function error(e){const l=$('loading');if(l)l.hidden=true;$('error').textContent=e.message||String(e)}
 async function api(url,data={},id='',off=0,signal){
  const timeout=AbortSignal.timeout?AbortSignal.timeout(120000):undefined
  const combined=signal&&timeout&&AbortSignal.any?AbortSignal.any([signal,timeout]):signal||timeout
@@ -782,12 +782,23 @@ if(admin){
  $('next').onclick=()=>{page++;dashboard().catch(error)}
  if(key)dashboard().catch(error)
  setInterval(()=>{if(key&&!document.hidden&&!linkMenuOpen)dashboard().catch(error)},10000)
-}else{
+}
+function fitEventTitle(){
+ const t=$('event');if(!t||!t.textContent||!t.style||typeof innerWidth!='number')return
+ const max=Math.min(52,Math.max(30,innerWidth*.11));let size=max
+ t.style.fontSize=size+'px'
+ while(t.scrollWidth>t.clientWidth&&size>12.5){size=Math.max(12.5,size*(t.clientWidth/t.scrollWidth)*.99);t.style.fontSize=size+'px';if(size<=12.5)break}
+}
+if(typeof addEventListener=='function'){addEventListener('resize',fitEventTitle);addEventListener('orientationchange',fitEventTitle)}
+if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitEventTitle)
+if(!admin){
  $('mode').textContent='Envio de arquivos'
+ const loading=$('loading');if(loading)loading.hidden=false
  api('info').then(({title,album,shareUrl,albumShareUrl,albumState,chunk})=>{
  portalShareUrl=albumShareUrl||shareUrl||'';portalAlbum=album||'';portalAlbumState=albumState||''
  renderAlbumAction()
- $('portal').hidden=false;$('event').textContent=album||title
+ if(loading)loading.hidden=true
+ $('portal').hidden=false;$('event').textContent=album||title;fitEventTitle()
  $('album').textContent=album?'As fotos vão para o álbum “'+album+'” no Google Fotos.':'As fotos vão para a biblioteca do Google Fotos do responsável.'
  const helpToggle=$('helpToggle'),helpBox=$('helpBox')
  if(helpToggle&&helpBox)helpToggle.onclick=()=>{helpBox.hidden=!helpBox.hidden;helpToggle.setAttribute('aria-expanded',String(!helpBox.hidden))}
